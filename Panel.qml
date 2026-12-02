@@ -3,7 +3,7 @@ import QtQuick.Controls
 import QtMultimedia
 import Quickshell
 import Quickshell.Io
-import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // UniFi Protect popup.
@@ -1100,11 +1100,11 @@ Panel {
     }
   }
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
-  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property color surface: Util.alpha(foreground, 0.05)
+  readonly property string fontFamily: bar ? bar.fontFamily : Commons.Style.font.family
+  readonly property color surface: Commons.Util.alpha(foreground, 0.05)
 
   component ActionButton: Button {
     property string label: ""
@@ -1114,9 +1114,9 @@ Panel {
     text: label
     bordered: outlined
     foreground: root.foreground
-    accent: Color.accent
+    accent: Commons.Color.accent
     fontFamily: root.fontFamily
-    fontSize: Style.font.bodySmall
+    fontSize: Commons.Style.font.bodySmall
     opacity: enabled ? 1 : 0.4
     onClicked: if (enabled) triggered()
   }
@@ -1166,7 +1166,7 @@ Panel {
     }
   }
 
-  readonly property int cardWidth: Style.space(root.columns === 1 ? 520 : (root.columns * 340))
+  readonly property int cardWidth: Commons.Style.space(root.columns === 1 ? 520 : (root.columns * 340))
 
   KeyboardPanel {
     id: panel
@@ -1175,14 +1175,14 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(root.liveMode ? Math.max(root.cardWidth, Style.space(860))
+    contentWidth: panel.fittedContentWidth(root.liveMode ? Math.max(root.cardWidth, Commons.Style.space(860))
                                                          : root.cardWidth)
     contentHeight: panel.fittedContentHeight(
-      headerRow.implicitHeight + Style.space(10)
+      headerRow.implicitHeight + Commons.Style.space(10)
         + (root.liveMode ? liveView.implicitHeight
            : root.settingUp ? setupCard.implicitHeight
            : root.alertsView ? alertsColumn.implicitHeight : content.implicitHeight),
-      Style.space(1000))
+      Commons.Style.space(1000))
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -1242,13 +1242,13 @@ Panel {
       Column {
         id: panelBody
         anchors.fill: parent
-        spacing: Style.space(10)
+        spacing: Commons.Style.space(10)
 
         // ---- header ----
         Row {
           id: headerRow
           width: parent.width
-          spacing: Style.space(8)
+          spacing: Commons.Style.space(8)
 
           Text {
             textFormat: Text.PlainText
@@ -1262,14 +1262,14 @@ Panel {
                     ? "  ·  " + root.onlineCount + "/" + root.shownCameras.length + " ONLINE" : "")
             color: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.subtitle
+            font.pixelSize: Commons.Style.font.subtitle
             font.bold: true
             elide: Text.ElideRight
           }
 
           Row {
             id: headerActions
-            spacing: Style.space(6)
+            spacing: Commons.Style.space(6)
 
             ActionButton {
               visible: root.liveMode
@@ -1350,12 +1350,12 @@ Panel {
               visible: !root.liveMode && !root.settingUp && !root.alertsView && root.configured
               anchors.verticalCenter: parent.verticalCenter
               textFormat: Text.PlainText
-              leftPadding: Style.space(4)
-              rightPadding: Style.space(2)
+              leftPadding: Commons.Style.space(4)
+              rightPadding: Commons.Style.space(2)
               text: "Protect ↗"
               color: protectArea.containsMouse ? root.foreground : root.dim
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: Commons.Style.font.bodySmall
               font.underline: protectArea.containsMouse
 
               MouseArea {
@@ -1383,12 +1383,12 @@ Panel {
           id: liveView
           visible: root.liveMode
           width: parent.width
-          spacing: Style.space(8)
+          spacing: Commons.Style.space(8)
 
           Rectangle {
             width: parent.width
             height: Math.round(width * 9 / 16)
-            radius: Style.cornerRadius
+            radius: Commons.Style.cornerRadius
             color: "black"
             clip: true
 
@@ -1413,7 +1413,7 @@ Panel {
             Text {
               anchors.centerIn: parent
               visible: root.recordingsView ? !root.clipLoaded : !root.playing
-              width: parent.width - Style.space(40)
+              width: parent.width - Commons.Style.space(40)
               horizontalAlignment: Text.AlignHCenter
               wrapMode: Text.WordWrap
               textFormat: Text.PlainText
@@ -1429,7 +1429,7 @@ Panel {
                     : "Enter plays the selected detection"
               color: failure !== "" ? root.urgent : "white"
               font.family: root.fontFamily
-              font.pixelSize: Style.font.body
+              font.pixelSize: Commons.Style.font.body
             }
 
             // REC badge: a recording, with the time it shows, never live.
@@ -1437,9 +1437,9 @@ Panel {
               visible: root.recordingsView && root.clipLoaded
               anchors.right: parent.right
               anchors.top: parent.top
-              anchors.margins: Style.space(10)
-              width: recLabel.implicitWidth + Style.space(14)
-              height: recLabel.implicitHeight + Style.space(6)
+              anchors.margins: Commons.Style.space(10)
+              width: recLabel.implicitWidth + Commons.Style.space(14)
+              height: recLabel.implicitHeight + Commons.Style.space(6)
               radius: height / 2
               color: Qt.rgba(0, 0, 0, 0.55)
 
@@ -1452,7 +1452,7 @@ Panel {
                                    ? root.eventWhen(root.playingClip.start + player.position / 1000) : "")
                 color: "white"
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
+                font.pixelSize: Commons.Style.font.caption
                 font.bold: true
               }
             }
@@ -1463,9 +1463,9 @@ Panel {
               visible: root.playing && !root.recordingsView
               anchors.right: parent.right
               anchors.top: parent.top
-              anchors.margins: Style.space(10)
-              width: liveLabel.implicitWidth + Style.space(14)
-              height: liveLabel.implicitHeight + Style.space(6)
+              anchors.margins: Commons.Style.space(10)
+              width: liveLabel.implicitWidth + Commons.Style.space(14)
+              height: liveLabel.implicitHeight + Commons.Style.space(6)
               radius: height / 2
               color: Qt.rgba(0, 0, 0, 0.55)
 
@@ -1476,7 +1476,7 @@ Panel {
                 text: "● LIVE"
                 color: "#ff5555"
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
+                font.pixelSize: Commons.Style.font.caption
                 font.bold: true
               }
             }
@@ -1492,7 +1492,7 @@ Panel {
           Row {
             visible: root.recordingsView && root.playingClip !== null
             width: parent.width
-            spacing: Style.space(8)
+            spacing: Commons.Style.space(8)
 
             Text {
               id: clipTime
@@ -1501,25 +1501,25 @@ Panel {
               text: root.clock(player.position) + " / " + root.clock(player.duration)
               color: root.dim
               font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
+              font.pixelSize: Commons.Style.font.caption
             }
 
             Item {
               width: parent.width - clipTime.width - parent.spacing
-              height: Style.space(16)
+              height: Commons.Style.space(16)
 
               Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
                 width: parent.width
-                height: Style.space(4)
+                height: Commons.Style.space(4)
                 radius: height / 2
-                color: Util.alpha(root.foreground, 0.15)
+                color: Commons.Util.alpha(root.foreground, 0.15)
 
                 Rectangle {
                   width: player.duration > 0 ? parent.width * Math.min(1, player.position / player.duration) : 0
                   height: parent.height
                   radius: parent.radius
-                  color: Color.accent
+                  color: Commons.Color.accent
                 }
               }
 
@@ -1546,7 +1546,7 @@ Panel {
                   : "←/→ switch camera  ·  1–9 jump  ·  M mute  ·  R recordings  ·  T timeline  ·  P or double-click pop out  ·  Esc back"
             color: root.dim
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            font.pixelSize: Commons.Style.font.caption
             elide: Text.ElideRight
           }
 
@@ -1555,9 +1555,9 @@ Panel {
             id: recordingsList
             visible: root.recordingsView && !root.recordingsNeedLogin && root.recordings.length > 0
             width: parent.width
-            height: visible ? Math.min(root.recordings.length, 4) * Style.space(68) : 0
+            height: visible ? Math.min(root.recordings.length, 4) * Commons.Style.space(68) : 0
             clip: true
-            spacing: Style.space(4)
+            spacing: Commons.Style.space(4)
             boundsBehavior: Flickable.StopAtBounds
             model: root.recordingsView ? root.recordings : []
 
@@ -1570,22 +1570,22 @@ Panel {
               readonly property bool selected: index === root.recordingIndex
               readonly property bool current: root.playingClip !== null
                                               && root.playingClip.eventStart === modelData.start
-              width: recordingsList.width - Style.space(8)
-              height: Style.space(64)
-              radius: Style.cornerRadius
+              width: recordingsList.width - Commons.Style.space(8)
+              height: Commons.Style.space(64)
+              radius: Commons.Style.cornerRadius
               color: recordingMouse.containsMouse || selected ? root.surface : "transparent"
-              border.width: selected ? Math.max(1, Style.space(1)) : 0
-              border.color: Color.accent
+              border.width: selected ? Math.max(1, Commons.Style.space(1)) : 0
+              border.color: Commons.Color.accent
 
               Row {
                 anchors.fill: parent
-                anchors.margins: Style.space(5)
-                spacing: Style.space(10)
+                anchors.margins: Commons.Style.space(5)
+                spacing: Commons.Style.space(10)
 
                 Rectangle {
-                  width: Style.space(96)
-                  height: Style.space(54)
-                  radius: Style.cornerRadius
+                  width: Commons.Style.space(96)
+                  height: Commons.Style.space(54)
+                  radius: Commons.Style.cornerRadius
                   color: root.surface
                   clip: true
 
@@ -1600,8 +1600,8 @@ Panel {
 
                 Column {
                   anchors.verticalCenter: parent.verticalCenter
-                  width: parent.width - Style.space(96) - parent.spacing
-                  spacing: Style.space(2)
+                  width: parent.width - Commons.Style.space(96) - parent.spacing
+                  spacing: Commons.Style.space(2)
 
                   Text {
                     width: parent.width
@@ -1609,7 +1609,7 @@ Panel {
                     text: (recordingRow.current ? "▶ " : "") + root.alertLabel(recordingRow.modelData.kind)
                     color: root.foreground
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
+                    font.pixelSize: Commons.Style.font.body
                     font.bold: true
                     elide: Text.ElideRight
                   }
@@ -1626,7 +1626,7 @@ Panel {
                     }
                     color: root.dim
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
+                    font.pixelSize: Commons.Style.font.caption
                     elide: Text.ElideRight
                   }
                 }
@@ -1646,7 +1646,7 @@ Panel {
           Column {
             visible: root.recordingsView && root.recordingsNeedLogin
             width: parent.width
-            spacing: Style.space(8)
+            spacing: Commons.Style.space(8)
 
             Text {
               width: parent.width
@@ -1659,7 +1659,7 @@ Panel {
                   + "view-only Protect role. The password goes to your keyring."
               color: root.dim
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: Commons.Style.font.bodySmall
             }
 
             TextField {
@@ -1669,7 +1669,7 @@ Panel {
               placeholderText: "Username"
               foreground: root.foreground
               font.family: root.fontFamily
-              font.pixelSize: Style.font.body
+              font.pixelSize: Commons.Style.font.body
               onAccepted: loginPasswordField.forceActiveFocus()
               Keys.onEscapePressed: root.backFromRecordings()
             }
@@ -1682,7 +1682,7 @@ Panel {
               placeholderText: "Password"
               foreground: root.foreground
               font.family: root.fontFamily
-              font.pixelSize: Style.font.body
+              font.pixelSize: Commons.Style.font.body
               onAccepted: root.signIn()
               Keys.onEscapePressed: root.backFromRecordings()
             }
@@ -1695,7 +1695,7 @@ Panel {
               text: root.loginError !== "" ? root.loginError : "Signing in…"
               color: root.loginError !== "" ? root.urgent : root.dim
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: Commons.Style.font.bodySmall
             }
 
             ActionButton {
@@ -1711,7 +1711,7 @@ Panel {
           id: setupCard
           visible: root.settingUp
           width: parent.width
-          spacing: Style.space(8)
+          spacing: Commons.Style.space(8)
 
           Text {
             textFormat: Text.PlainText
@@ -1719,7 +1719,7 @@ Panel {
             text: root.configured ? "Add a UniFi Protect console" : "Connect your UniFi Protect console"
             color: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.body
+            font.pixelSize: Commons.Style.font.body
             font.bold: true
           }
 
@@ -1733,7 +1733,7 @@ Panel {
                 + "Cloud Key running Protect. Each console needs its own setup."
             color: root.dim
             font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
+            font.pixelSize: Commons.Style.font.bodySmall
           }
 
           TextField {
@@ -1745,7 +1745,7 @@ Panel {
             text: root.configured ? "" : "192.168.1.1"
             foreground: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.body
+            font.pixelSize: Commons.Style.font.body
             onAccepted: root.probeConsole()
             Keys.onEscapePressed: root.cancelSetup()
           }
@@ -1759,7 +1759,7 @@ Panel {
             text: root.setupHost + " presents this certificate (SHA-256):\n" + root.setupPin
             color: root.dim
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            font.pixelSize: Commons.Style.font.caption
           }
 
           Text {
@@ -1771,7 +1771,7 @@ Panel {
                 + "expected it (firmware update, factory reset)."
             color: root.urgent
             font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
+            font.pixelSize: Commons.Style.font.bodySmall
           }
 
           Text {
@@ -1786,7 +1786,7 @@ Panel {
                 + "Settings, scroll the tabs sideways), then Create API Key. It is shown once."
             color: root.dim
             font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
+            font.pixelSize: Commons.Style.font.bodySmall
           }
 
           TextField {
@@ -1799,7 +1799,7 @@ Panel {
                                                 : "API key (paste with Super+V)"
             foreground: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.body
+            font.pixelSize: Commons.Style.font.body
             onAccepted: root.connectConsole()
             Keys.onEscapePressed: root.cancelSetup()
           }
@@ -1812,7 +1812,7 @@ Panel {
             placeholderText: "Name, e.g. NVR"
             foreground: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.body
+            font.pixelSize: Commons.Style.font.body
             onAccepted: root.connectConsole()
             Keys.onEscapePressed: root.cancelSetup()
           }
@@ -1825,11 +1825,11 @@ Panel {
             text: root.setupError !== "" ? root.setupError : root.setupBusy
             color: root.setupError !== "" ? root.urgent : root.dim
             font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
+            font.pixelSize: Commons.Style.font.bodySmall
           }
 
           Row {
-            spacing: Style.space(6)
+            spacing: Commons.Style.space(6)
 
             ActionButton {
               visible: root.setupStep === "address"
@@ -1867,7 +1867,7 @@ Panel {
             text: "Prefer the terminal? Run setup there instead"
             color: root.dim
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            font.pixelSize: Commons.Style.font.caption
             font.underline: setupTerminalMouse.containsMouse
 
             MouseArea {
@@ -1896,7 +1896,7 @@ Panel {
           Column {
             id: alertsColumn
             width: alertsScroll.width
-            spacing: Style.space(4)
+            spacing: Commons.Style.space(4)
 
             Text {
               visible: root.logAlerts.length === 0
@@ -1908,9 +1908,9 @@ Panel {
                     : "No alerts. Arm a camera with the bell on its tile to be told when it sees a person, a vehicle or a doorbell ring."
               color: root.dim
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              topPadding: Style.space(8)
-              bottomPadding: Style.space(8)
+              font.pixelSize: Commons.Style.font.bodySmall
+              topPadding: Commons.Style.space(8)
+              bottomPadding: Commons.Style.space(8)
             }
 
             Repeater {
@@ -1921,19 +1921,19 @@ Panel {
                 required property var modelData
                 readonly property bool isNew: root.after(modelData, root.seenBeforeSeq, root.seenBefore)
                 width: alertsColumn.width
-                height: Style.space(64)
-                radius: Style.cornerRadius
+                height: Commons.Style.space(64)
+                radius: Commons.Style.cornerRadius
                 color: alertMouse.containsMouse ? root.surface : "transparent"
 
                 Row {
                   anchors.fill: parent
-                  anchors.margins: Style.space(5)
-                  spacing: Style.space(10)
+                  anchors.margins: Commons.Style.space(5)
+                  spacing: Commons.Style.space(10)
 
                   Rectangle {
-                    width: Style.space(96)
-                    height: Style.space(54)
-                    radius: Style.cornerRadius
+                    width: Commons.Style.space(96)
+                    height: Commons.Style.space(54)
+                    radius: Commons.Style.cornerRadius
                     color: root.surface
                     clip: true
 
@@ -1950,8 +1950,8 @@ Panel {
 
                   Column {
                     anchors.verticalCenter: parent.verticalCenter
-                    width: parent.width - Style.space(96) - parent.spacing
-                    spacing: Style.space(2)
+                    width: parent.width - Commons.Style.space(96) - parent.spacing
+                    spacing: Commons.Style.space(2)
 
                     Text {
                       width: parent.width
@@ -1960,7 +1960,7 @@ Panel {
                             + "  ·  " + alertRow.modelData.camera
                       color: alertRow.isNew ? root.urgent : root.foreground
                       font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
+                      font.pixelSize: Commons.Style.font.body
                       font.bold: true
                       elide: Text.ElideRight
                     }
@@ -1977,7 +1977,7 @@ Panel {
                       }
                       color: root.dim
                       font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
+                      font.pixelSize: Commons.Style.font.caption
                       elide: Text.ElideRight
                     }
                   }
@@ -2003,8 +2003,8 @@ Panel {
                     + "  ·  last 24 hours  ·  Esc back"
               color: root.dim
               font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              topPadding: Style.space(6)
+              font.pixelSize: Commons.Style.font.caption
+              topPadding: Commons.Style.space(6)
             }
           }
         }
@@ -2025,13 +2025,13 @@ Panel {
           Column {
             id: content
             width: bodyScroll.width
-            spacing: Style.space(10)
+            spacing: Commons.Style.space(10)
 
             // ---- settings, behind the cog ----
             Row {
               visible: root.settingsOpen && root.configured
               width: parent.width
-              spacing: Style.space(8)
+              spacing: Commons.Style.space(8)
 
               Text {
                 textFormat: Text.PlainText
@@ -2039,7 +2039,7 @@ Panel {
                 text: root.consoles.length + (root.consoles.length === 1 ? " console" : " consoles")
                 color: root.dim
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
+                font.pixelSize: Commons.Style.font.bodySmall
               }
 
               ActionButton {
@@ -2060,15 +2060,15 @@ Panel {
               text: root.setupDone
               color: root.dim
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: Commons.Style.font.bodySmall
             }
 
             // ---- first-run ----
             Rectangle {
               visible: !root.configured
               width: parent.width
-              height: visible ? setupColumn.implicitHeight + Style.space(24) : 0
-              radius: Style.cornerRadius
+              height: visible ? setupColumn.implicitHeight + Commons.Style.space(24) : 0
+              radius: Commons.Style.cornerRadius
               color: root.surface
 
               Column {
@@ -2076,8 +2076,8 @@ Panel {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: parent.top
-                anchors.margins: Style.space(12)
-                spacing: Style.space(8)
+                anchors.margins: Commons.Style.space(12)
+                spacing: Commons.Style.space(8)
 
                 Text {
                   textFormat: Text.PlainText
@@ -2085,7 +2085,7 @@ Panel {
                   text: "Connect your UniFi Protect console"
                   color: root.foreground
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
+                  font.pixelSize: Commons.Style.font.body
                   font.bold: true
                 }
 
@@ -2097,7 +2097,7 @@ Panel {
                       + "the key in your keyring (or a file only you can read)."
                   color: root.dim
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
+                  font.pixelSize: Commons.Style.font.bodySmall
                 }
 
                 ActionButton {
@@ -2115,7 +2115,7 @@ Panel {
               text: "Alerts paused · " + root.alertProblems.join("; ")
               color: root.urgent
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: Commons.Style.font.bodySmall
             }
 
             Text {
@@ -2127,7 +2127,7 @@ Panel {
                   + " · its cameras show their last snapshot"
               color: root.urgent
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: Commons.Style.font.bodySmall
             }
 
             Text {
@@ -2138,7 +2138,7 @@ Panel {
               text: "No cameras on this console."
               color: root.dim
               font.family: root.fontFamily
-              font.pixelSize: Style.font.body
+              font.pixelSize: Commons.Style.font.body
               horizontalAlignment: Text.AlignHCenter
             }
 
@@ -2147,7 +2147,7 @@ Panel {
               visible: root.configured
               width: parent.width
               columns: Math.min(root.columns, Math.max(1, root.cameras.length))
-              spacing: Style.space(8)
+              spacing: Commons.Style.space(8)
 
               readonly property real tileWidth: (width - spacing * (columns - 1)) / columns
 
@@ -2162,13 +2162,13 @@ Panel {
 
                   width: grid.tileWidth
                   height: Math.round(width * 9 / 16)
-                  radius: Style.cornerRadius
+                  radius: Commons.Style.cornerRadius
                   color: root.surface
                   clip: true
                   readonly property var alert: root.recentAlert(modelData.uid)
                   readonly property bool armed: modelData.alerts && modelData.alerts.length > 0
-                  border.width: alert || selected || tileMouse.containsMouse ? Math.max(1, Style.space(2)) : 0
-                  border.color: alert ? root.urgent : Color.accent
+                  border.width: alert || selected || tileMouse.containsMouse ? Math.max(1, Commons.Style.space(2)) : 0
+                  border.color: alert ? root.urgent : Commons.Color.accent
 
                   readonly property bool hiddenTile: root.isHidden(modelData)
 
@@ -2183,9 +2183,9 @@ Panel {
                     visible: tile.hiddenTile
                     anchors.top: parent.top
                     anchors.left: parent.left
-                    anchors.margins: Style.space(8)
-                    width: hiddenLabel.implicitWidth + Style.space(12)
-                    height: hiddenLabel.implicitHeight + Style.space(4)
+                    anchors.margins: Commons.Style.space(8)
+                    width: hiddenLabel.implicitWidth + Commons.Style.space(12)
+                    height: hiddenLabel.implicitHeight + Commons.Style.space(4)
                     radius: height / 2
                     color: Qt.rgba(0, 0, 0, 0.6)
 
@@ -2196,7 +2196,7 @@ Panel {
                       text: tile.modelData.hidden ? "HIDDEN" : "HIDDEN · OFFLINE"
                       color: "white"
                       font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
+                      font.pixelSize: Commons.Style.font.caption
                       font.bold: true
                     }
                   }
@@ -2208,21 +2208,21 @@ Panel {
                     text: tile.modelData.online ? "Loading…" : "Offline"
                     color: tile.modelData.online ? root.dim : root.urgent
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    font.pixelSize: Commons.Style.font.bodySmall
                   }
 
                   Scrim {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
-                    height: Style.space(40)
+                    height: Commons.Style.space(40)
                   }
 
                   Text {
                     anchors.left: parent.left
                     anchors.right: bellButton.left
                     anchors.bottom: parent.bottom
-                    anchors.margins: Style.space(8)
+                    anchors.margins: Commons.Style.space(8)
                     textFormat: Text.PlainText
                     text: (tile.index < 9 ? (tile.index + 1) + "  " : "")
                         + (tile.modelData.favorite ? "★ " : "") + (tile.armed ? "\uf0f3 " : "")
@@ -2230,7 +2230,7 @@ Panel {
                         + (root.multiConsole ? "  ·  " + tile.modelData.consoleName : "")
                     color: "white"
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    font.pixelSize: Commons.Style.font.bodySmall
                     font.bold: true
                     elide: Text.ElideRight
                   }
@@ -2249,9 +2249,9 @@ Panel {
                     visible: tile.alert !== null
                     anchors.top: parent.top
                     anchors.right: parent.right
-                    anchors.margins: Style.space(8)
-                    width: alertBadge.implicitWidth + Style.space(12)
-                    height: alertBadge.implicitHeight + Style.space(4)
+                    anchors.margins: Commons.Style.space(8)
+                    width: alertBadge.implicitWidth + Commons.Style.space(12)
+                    height: alertBadge.implicitHeight + Commons.Style.space(4)
                     radius: height / 2
                     color: root.urgent
 
@@ -2262,7 +2262,7 @@ Panel {
                       text: tile.alert ? root.alertLabel(tile.alert.kind) + " · " + root.ago(tile.alert.start) : ""
                       color: "white"
                       font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
+                      font.pixelSize: Commons.Style.font.caption
                       font.bold: true
                     }
                   }
@@ -2271,7 +2271,7 @@ Panel {
                     id: bellButton
                     anchors.right: starButton.left
                     anchors.bottom: parent.bottom
-                    anchors.margins: Style.space(4)
+                    anchors.margins: Commons.Style.space(4)
                     visible: tile.modelData.online || tile.armed
                     property bool pointerInside: false
                     opacity: tileMouse.containsMouse || pointerInside ? 1 : 0
@@ -2289,7 +2289,7 @@ Panel {
                     anchors.right: hideButton.visible ? hideButton.left
                                  : (popButton.visible ? popButton.left : parent.right)
                     anchors.bottom: parent.bottom
-                    anchors.margins: Style.space(4)
+                    anchors.margins: Commons.Style.space(4)
                     property bool pointerInside: false
                     opacity: tileMouse.containsMouse || pointerInside ? 1 : 0
                     onHovered: function(isHovered) { pointerInside = isHovered }
@@ -2305,7 +2305,7 @@ Panel {
                     id: hideButton
                     anchors.right: popButton.visible ? popButton.left : parent.right
                     anchors.bottom: parent.bottom
-                    anchors.margins: Style.space(4)
+                    anchors.margins: Commons.Style.space(4)
                     // Cameras hidden only for being offline come back via
                     // "Show offline", not one by one.
                     visible: !tile.hiddenTile || tile.modelData.hidden
@@ -2323,7 +2323,7 @@ Panel {
                     id: popButton
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
-                    anchors.margins: Style.space(4)
+                    anchors.margins: Commons.Style.space(4)
                     visible: tile.modelData.online
                     property bool pointerInside: false
                     opacity: tileMouse.containsMouse || pointerInside ? 1 : 0
@@ -2341,7 +2341,7 @@ Panel {
             Row {
               visible: root.configured && root.allCameras.length > 0
               anchors.horizontalCenter: parent.horizontalCenter
-              spacing: Style.space(6)
+              spacing: Commons.Style.space(6)
 
               ActionButton {
                 visible: root.armedCount > 0
@@ -2378,7 +2378,7 @@ Panel {
                     + ". Its settings stay with the one that had them; check which console is right."
               color: root.urgent
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: Commons.Style.font.bodySmall
             }
 
             Text {
@@ -2389,7 +2389,7 @@ Panel {
                   + root.consoles.map(function(c) { return c.name }).join(", ")
               color: root.dim
               font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
+              font.pixelSize: Commons.Style.font.caption
               horizontalAlignment: Text.AlignHCenter
               elide: Text.ElideRight
             }
@@ -2402,7 +2402,7 @@ Panel {
               text: "UniFi Protect for Omarchy v" + root.pluginVersion
               color: versionMouse.containsMouse && root.releaseUrl !== "" ? root.foreground : root.dim
               font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
+              font.pixelSize: Commons.Style.font.caption
               font.underline: versionMouse.containsMouse && root.releaseUrl !== ""
 
               MouseArea {

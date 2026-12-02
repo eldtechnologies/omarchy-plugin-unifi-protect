@@ -1,7 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Bar entry for UniFi Protect.
@@ -115,7 +115,8 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.configured ? root.icon : root.icon + "  setup"
+    // A vertical bar is one icon wide: no room for a word beside it.
+    text: root.configured || root.vertical ? root.icon : root.icon + "  setup"
     labelVisible: true
     hasVisualContent: text !== ""
     horizontalMargin: 9.625
@@ -144,15 +145,15 @@ BarWidget {
 
     Rectangle {
       visible: root.stale && root.configured
-      width: Style.space(5)
+      width: Commons.Style.space(5)
       height: width
       radius: width / 2
-      color: root.bar ? root.bar.urgent : Color.urgent
+      color: root.bar ? root.bar.urgent : Commons.Color.urgent
       opacity: 0.8
       anchors.right: parent.right
       anchors.top: parent.top
-      anchors.rightMargin: Style.space(2)
-      anchors.topMargin: Style.space(2)
+      anchors.rightMargin: Commons.Style.space(2)
+      anchors.topMargin: Commons.Style.space(2)
     }
   }
 }
