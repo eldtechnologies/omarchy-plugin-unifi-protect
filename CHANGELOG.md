@@ -3,7 +3,7 @@
 All notable changes to this plugin. The version is set in `manifest.json`;
 `eld-unifi-protect --version` reads it from there.
 
-## Unreleased
+## 0.7.0 — 2026-12-02
 
 ### Added
 
@@ -21,6 +21,11 @@ All notable changes to this plugin. The version is set in `manifest.json`;
 - **An enlarged timeline camera starts at once:** it shows the
   low-quality clip first and changes to the full-quality one when that
   arrives, instead of waiting seconds for a minute of 4K.
+
+- **Omarchy 4.5 and later (Qt 6.12):** the shell's colours and sizes are
+  named through `Commons`, since Qt 6.12 has a `Color` type of its own
+  that shadows the shell's. On a vertical bar the widget shows only its
+  icon when not set up.
 
 ### Security
 
