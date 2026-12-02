@@ -674,7 +674,7 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         try:
             # Anyone may rename things in the folder above: refused...
             os.chmod(helpers.VIDEOS, 0o777)
-            with self.assertRaisesRegex(h.ProtectError, "not yours alone"):
+            with self.assertRaisesRegex(h.ProtectError, "anyone may rename"):
                 h.saved_clips_dir()
             # ...unless it is sticky, like /tmp, where only one's own can be.
             os.chmod(helpers.VIDEOS, 0o1777)

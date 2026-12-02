@@ -3,7 +3,7 @@
 All notable changes to this plugin. The version is set in `manifest.json`;
 `eld-unifi-protect --version` reads it from there.
 
-## Unreleased
+## 0.7.0 — 2026-12-02
 
 ### Added
 
@@ -21,6 +21,11 @@ All notable changes to this plugin. The version is set in `manifest.json`;
 - **An enlarged timeline camera starts at once:** it shows the
   low-quality clip first and changes to the full-quality one when that
   arrives, instead of waiting seconds for a minute of 4K.
+
+- **Omarchy 4.5 and later (Qt 6.12):** the shell's colours and sizes are
+  named through `Commons`, since Qt 6.12 has a `Color` type of its own
+  that shadows the shell's. On a vertical bar the widget shows only its
+  icon when not set up.
 
 ### Security
 
@@ -47,8 +52,8 @@ From a security review of the whole plugin before this release.
 - **Timeline memory:** clips being fetched share a budget (300 MB) and
   each is limited to 200 MB, so a console sending endless video cannot
   fill the runtime directory, which the whole desktop session uses.
-- **Saved clips:** the folder must be your own and not a link, with
-  nobody else able to write in it or rename it away; files are created
+- **Saved clips:** the folder must be your own and not a link, and not
+  open for everyone to write in or rename away; files are created
   anew, never through a link; a save cut off by closing the
   window no longer leaves its half-written file behind.
 - **Smaller limits:** one time budget per API request across its
