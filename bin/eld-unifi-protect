@@ -3675,9 +3675,11 @@ SAVED_CLIP_PARTIAL = re.compile(r".+\.mp4\.(\d+)\.[0-9a-f]{8}\.part")
 def saved_clips_dir():
     """The folder saved clips go to, made if need be: ours, and a real folder.
 
-    The videos folder may be anywhere the user dirs say, a shared drive
-    included. A folder someone else owns, or a link to one, is refused:
-    its owner could swap what is written there.
+    The videos folder may be anywhere the user dirs say. A folder someone
+    else owns, or a link to one, is refused: its owner could swap what is
+    written there. So is one that anybody may write in or rename away,
+    which is every folder on a drive mounted without permissions for all
+    (umask=000): such a drive has to be mounted for its user alone.
     """
     folder = os.path.join(videos_dir(), SAVED_CLIPS_FOLDER)
     try:
@@ -3688,7 +3690,8 @@ def saved_clips_dir():
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise ProtectError(f"cannot save to {folder}: it is a link, or not your own folder")
     if info.st_mode & stat.S_IWOTH:
-        raise ProtectError(f"cannot save to {folder}: anyone may write there")
+        raise ProtectError(f"cannot save to {folder}: anyone may write there "
+                           "(a drive without permissions must be mounted for you alone)")
     # Whoever may rename things in the folder above could put another in
     # this one's place between this check and the writing.
     try:
@@ -3697,7 +3700,8 @@ def saved_clips_dir():
         raise ProtectError(f"cannot save to {folder}: {error.strerror or error}")
     open_to_all = above.st_mode & stat.S_IWOTH and not above.st_mode & stat.S_ISVTX
     if above.st_uid not in (os.getuid(), 0) or open_to_all:
-        raise ProtectError(f"cannot save to {folder}: the folder it is in is not yours alone to change")
+        raise ProtectError(f"cannot save to {folder}: anyone may rename things in the folder it is in, "
+                           "or it is someone else's")
     return folder
 
 
@@ -3771,6 +3775,7 @@ class TimelineServer:
     """
 
     SESSION_RETRY = 30      # seconds before a session that failed to sign in is tried anew
+    CONFIG_GRACE = 30       # seconds a config that cannot be read is tried again
 
     def __init__(self, config, out=None, folder=None):
         self.config = config
@@ -3785,6 +3790,7 @@ class TimelineServer:
         self.fetching = 0       # bytes of clips being fetched
         self.saved_to = None    # the folder a save is writing in
         self.demo = demo_on()
+        self.unreadable_since = None
         self.stills = {}        # (uid, slot) -> paths, oldest first
         self.counter = 0
         self.serial = 0
@@ -3822,9 +3828,10 @@ class TimelineServer:
 
         Before anything is looked up in the config: a console removed and
         added back must be found again. A config that is gone (the last
-        console removed) or unreadable is an empty one, so its logins do
-        not live on in this process; nor do those of the other kind when
-        demo mode is switched.
+        console removed) is an empty one, so its logins do not live on in
+        this process; nor do those of the other kind when demo mode is
+        switched. One that cannot be read is tried again for a while (it
+        may be being rewritten), and then counts as empty too.
         """
         with self.lock:
             stamp, demo = self.stamp(), demo_on()
@@ -3832,10 +3839,14 @@ class TimelineServer:
                 return
             try:
                 config = load_config()
+                self.unreadable_since = None
             except ProtectError:
                 # Unreadable just now (being rewritten, say): what there
                 # was stays, and the next request reads it again.
-                if demo == self.demo:
+                now = time.monotonic()
+                if self.unreadable_since is None:
+                    self.unreadable_since = now
+                if demo == self.demo and now - self.unreadable_since < self.CONFIG_GRACE:
                     return
                 config = None
             self.config, self.config_stamp, self.demo = config or {"consoles": []}, stamp, demo
@@ -3958,8 +3969,10 @@ class TimelineServer:
             remove_partial_saves(folder, older_than=SAVED_CLIP_DEADLINE)
             path = saved_clip_path(folder, camera_name(request["uid"]), start)
             try:
+                # Time in step with the stretch: a console trickling a
+                # short one does not hold every save up for the hour.
                 session.export(camera_id, start, end, quality, path, limit=SAVED_CLIP_MAX_BYTES,
-                               deadline=SAVED_CLIP_DEADLINE)
+                               deadline=min(SAVED_CLIP_DEADLINE, max(CLIP_DEADLINE, int((end - start) * 6))))
             except ClipTooLarge:
                 raise ProtectError("the clip is too large to save; try a shorter stretch")
         return {"path": path, "start": start, "end": end}
@@ -4349,9 +4362,10 @@ def merge_cameras(cameras, previous=()):
 def previous_state():
     try:
         with open(STATE_PATH) as handle:
-            return json.load(handle)
+            state = json.load(handle)
     except (OSError, ValueError):
         return {}
+    return state if isinstance(state, dict) else {}
 
 
 def fetch_console(console, config):
@@ -4444,10 +4458,21 @@ def poll_cameras(config=None):
     else:
         merged = merge_cameras(cameras, [{"mac": mac, "uid": uid, "macFrom": taken_from}
                                          for mac, (uid, taken_from) in held.items()])
+        failed = {console["id"] for console, result in zip(consoles, results) if result["error"] is not None}
         for camera in merged:
-            if camera.get("mac"):
-                held.pop(camera["mac"], None)       # the newest last
-                held[camera["mac"]] = [camera["uid"], camera.get("macFrom")]
+            mac = camera.get("mac")
+            if not mac:
+                continue
+            holder = held.get(mac, [camera["uid"]])[0]
+            if holder != camera["uid"] and holder.split("_")[0] in failed:
+                # Its holder's console cannot be reached, and nothing of
+                # the holder is listed (the list was replaced meanwhile):
+                # as with one listed stale, the MAC stays the holder's.
+                camera["mac"] = ""
+                camera["macConflict"] = True
+                continue
+            held.pop(mac, None)       # the newest last
+            held[mac] = [camera["uid"], camera.get("macFrom")]
         for mac in list(held)[:max(0, len(held) - MAC_HOLDERS_KEPT)]:
             del held[mac]
 

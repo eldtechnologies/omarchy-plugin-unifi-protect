@@ -903,6 +903,9 @@ ShellRoot {
     property string problem: ""
     // The helper had too much to fetch: no clip is asked for before then.
     property real busyUntil: 0
+    // How often this minute's clip would not play.
+    property real triedChunk: -1
+    property int tries: 0
     function busy() {
       busyUntil = Date.now() + retryTimer.interval
       retryTimer.restart()
@@ -968,6 +971,8 @@ ShellRoot {
       stillAt = -1
       stillAsked = -1
       refetchedAt = 0
+      busyUntil = 0
+      triedChunk = -1
       problem = ""
       refresh()
     }
@@ -1051,9 +1056,12 @@ ShellRoot {
       var playing = deck !== front && front.clip !== null && front.clip.chunk === shell.chunkStart
       var wanted = deck !== front && deck.clip !== null && deck.clip.chunk === shell.chunkStart && !playing
       if (deck === front || wanted) problem = message
-      // The helper would hand the same file over again: not asked for
-      // again in this minute.
-      if (wanted) failedChunk = shell.chunkStart
+      // Asked for again (another quality or a longer clip may play), but
+      // not without end: the helper may hand the same file over each time.
+      if (wanted) {
+        if (triedChunk !== shell.chunkStart) { triedChunk = shell.chunkStart; tries = 0 }
+        if (++tries >= 3) failedChunk = shell.chunkStart
+      }
       if (deck !== front) {
         if (shown === deck) shown = front
         deck.release()
@@ -1220,7 +1228,8 @@ ShellRoot {
     Timer {
       id: retryTimer
       interval: 2000
-      onTriggered: playback.refresh()
+      // The timer may fire a moment before the time it was set for.
+      onTriggered: { playback.busyUntil = 0; playback.refresh() }
     }
 
     onActiveChanged: {
@@ -1242,7 +1251,7 @@ ShellRoot {
       target: shell
       function onPlayheadChanged() { if (shell.scrubbing) playback.refresh() }
       function onScrubbingChanged() { playback.refresh() }
-      function onSeekSerialChanged() { playback.failedChunk = -1; playback.refresh() }
+      function onSeekSerialChanged() { playback.failedChunk = -1; playback.triedChunk = -1; playback.refresh() }
       function onChunkStartChanged() { if (!shell.scrubbing) playback.refresh() }
       function onPausedChanged() { playback.refresh() }
       function onBackendReadyChanged() {
@@ -1253,6 +1262,8 @@ ShellRoot {
         playback.failedChunk = -1
         playback.upgradeChunk = -1
         playback.fetchedAhead = -1
+        playback.busyUntil = 0
+        playback.triedChunk = -1
         playback.refresh()
       }
       function onNowChanged() { if (!shell.scrubbing) playback.refresh() }

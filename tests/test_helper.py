@@ -497,6 +497,21 @@ class ConsoleInput(unittest.TestCase):
                 listed.update(demo=[dict(cam("demo"), mac="001122334455")])
                 demo = h.poll_cameras({"consoles": [{"id": "demo", "name": "Demo", "host": "d"}], "timeoutSec": 2})
                 self.assertEqual(keys(demo), {"demo_x": "001122334455"})
+            # Claimed while its console cannot be reached, with nothing
+            # of the camera listed any more: the MAC is not handed over.
+            listed.update(gw=[cam("gw")])
+            real_fetch = fetch
+
+            def nvr_down(console, config):
+                if console["id"] == "nvr":
+                    return {"cameras": None, "error": "unreachable"}
+                return real_fetch(console, config)
+
+            with mock.patch.object(h, "fetch_console", nvr_down):
+                self.assertEqual(keys(h.poll_cameras(config)), {"gw_x": "gw_x"})
+            self.assertEqual(keys(h.poll_cameras(config)), {"nvr_x": mac, "gw_x": "gw_x"})
+            listed.pop("gw")
+            h.poll_cameras(config)
             # Another console claims the MAC while the camera is offline...
             listed.update(nvr=[cam("nvr", online=False)], gw=[cam("gw")])
             self.assertEqual(keys(h.poll_cameras(config)), {"gw_x": mac})
