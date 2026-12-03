@@ -3,6 +3,24 @@
 All notable changes to this plugin. The version is set in `manifest.json`;
 `eld-unifi-protect --version` reads it from there.
 
+## 0.7.1 — 2026-12-03
+
+### Security
+
+- **Saved clips, a private folder:** the `UniFi Protect` folder in your
+  videos folder must now be writable by you alone. One a group may
+  write in is refused, as one open to everyone already was, and so is
+  a videos folder where a group could rename it away. If a save is
+  refused, `chmod go-w` on the folder puts it right.
+- **Saved clips, the file that was received:** the folder is opened
+  once and everything is written through that open folder, not by its
+  name, so it cannot be swapped for another between the check and the
+  writing. The finished file is given its name through its open
+  descriptor, and the name is then checked to be that very file; where
+  a filesystem has no hard links it is renamed, with the same check
+  before and after. Timeline and recordings clips are written the same
+  way.
+
 ## 0.7.0 — 2026-12-02
 
 ### Added

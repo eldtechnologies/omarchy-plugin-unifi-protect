@@ -11,6 +11,7 @@ authenticated with a console API key (X-API-KEY).
 
 import argparse
 import base64
+import errno
 import asyncio
 import fcntl
 import getpass
@@ -3321,13 +3322,16 @@ class ProtectSession:
             modes[camera["id"]] = {"coverage": RECORDING_MODES.get(mode, "unknown"), "from": oldest}
         return modes
 
-    def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None):
+    def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
+               dir_fd=None):
         """Write the recording between two times (seconds) to path as MP4.
 
         limit: the most bytes to write; the default is for clips kept in
         memory (the runtime dir). spend: called with each chunk's size
         before it is written, to raise when a shared budget runs out.
         deadline: seconds for the whole of it, when not a clip's.
+        dir_fd: the open folder path is in, to write there by that and
+        not by the folder's name.
         """
         try:
             conn, response = self.open("/video/export", params={
@@ -3336,12 +3340,10 @@ class ProtectSession:
         except NotFound:
             # What the console answers for a time it has no footage of.
             raise NoFootage("the console has no video for that time; is the camera recording it?")
-        # Its own name: two exports to one path must not share a file.
-        partial = f"{path}.{os.getpid()}.{secrets.token_hex(4)}.part"
         written = 0
         try:
-            # A new file of its own, never one planted there or a link.
-            with open(os.open(partial, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w+b") as out:
+            with NewFile(path, dir_fd) as new:
+                out = new.file
                 while True:
                     chunk = response.read(256 * 1024)
                     if not chunk:
@@ -3358,13 +3360,13 @@ class ProtectSession:
                         raise ProtectError(f"cannot write the clip: {error.strerror or error}")
                 out.seek(0)
                 head = out.read(12)
-            if response.length:
-                raise ProtectError("the console stopped sending the clip partway; try again")
-            # An MP4 starts with an "ftyp" box; anything else is an error page.
-            if written < 1024 or head[4:8] != b"ftyp":
-                raise NoFootage("the console sent no video for that time; "
-                                "is the camera recording it?")
-            os.replace(partial, path)
+                if response.length:
+                    raise ProtectError("the console stopped sending the clip partway; try again")
+                # An MP4 starts with an "ftyp" box; anything else is an error page.
+                if written < 1024 or head[4:8] != b"ftyp":
+                    raise NoFootage("the console sent no video for that time; "
+                                    "is the camera recording it?")
+                new.publish()
         except http.client.HTTPException:
             raise ProtectError("the console stopped sending the clip partway; try again")
         except OSError as error:
@@ -3373,8 +3375,6 @@ class ProtectSession:
             raise ProtectError(f"cannot save the clip: {error}")
         finally:
             conn.finish()
-            if os.path.exists(partial):
-                os.remove(partial)
 
 
 class DemoSession:
@@ -3432,22 +3432,24 @@ class DemoSession:
         with open(os.path.join(DEMO_DIR, f"{camera}.jpg"), "rb") as handle:
             return handle.read()
 
-    def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None):
+    def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
+               dir_fd=None):
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise ProtectError("demo mode needs ffmpeg")
-        partial = f"{path}.{os.getpid()}.part"
         try:
-            subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-i", os.path.join(DEMO_DIR, f"{camera_id}.mp4"),
-                            "-t", f"{min(end - start, 59):.1f}", "-c", "copy", "-f", "mp4", partial],
-                           check=True, capture_output=True)
-            os.chmod(partial, 0o600)
-            os.replace(partial, path)
+            with NewFile(path, dir_fd) as new:
+                # Into the file already open, by its descriptor: ffmpeg is
+                # given no name in the folder to write to.
+                fd = new.file.fileno()
+                subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-i", os.path.join(DEMO_DIR, f"{camera_id}.mp4"),
+                                "-t", f"{min(end - start, 59):.1f}", "-c", "copy", "-f", "mp4",
+                                f"/proc/self/fd/{fd}"], check=True, capture_output=True, pass_fds=[fd])
+                new.publish()
         except subprocess.CalledProcessError as error:
             raise ProtectError(f"demo clip failed: {error.stderr.decode(errors='replace').strip()}")
-        finally:
-            if os.path.exists(partial):
-                os.remove(partial)
+        except OSError as error:
+            raise ProtectError(f"cannot save the clip: {error}")
 
 
 def recordings_for(config, uid, hours=24, motion=False):
@@ -3669,68 +3671,140 @@ def videos_dir():
     return os.path.join(home, "Videos")
 
 
+class NewFile:
+    """A file written under a name of its own, then given its real one.
+
+    The file stays open from its first byte until it has its name, which
+    it is given through its descriptor, and the name is then checked to be
+    that very file: what is at the path is what was written, not something
+    put there in between. In a folder, when
+    dir_fd is its open descriptor: nothing is then looked up by the
+    folder's own name, which could have come to mean another.
+    """
+
+    def __init__(self, path, dir_fd=None):
+        self.dir_fd = dir_fd
+        self.name = path if dir_fd is None else os.path.basename(path)
+        # Its own name: two writers of one path must not share a file.
+        self.partial = f"{self.name}.{os.getpid()}.{secrets.token_hex(4)}.part"
+        self.file = None
+
+    def __enter__(self):
+        # A new file of its own, never one planted there or a link.
+        fd = os.open(self.partial, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                     dir_fd=self.dir_fd)
+        self.file = open(fd, "w+b")
+        return self
+
+    def named(self, name):
+        """Whether name is, right now, the file being written."""
+        try:
+            there = os.stat(name, dir_fd=self.dir_fd, follow_symlinks=False)
+        except OSError:
+            return False
+        mine = os.fstat(self.file.fileno())
+        return (there.st_dev, there.st_ino) == (mine.st_dev, mine.st_ino)
+
+    def publish(self):
+        self.file.flush()
+        try:
+            # The open file itself is given the name, through its
+            # descriptor: no name is looked up to find what to publish.
+            os.link(f"/proc/self/fd/{self.file.fileno()}", self.name, dst_dir_fd=self.dir_fd)
+        except OSError:
+            # The name is taken (a clip fetched again), or the filesystem
+            # has no hard links (FAT): renamed there, if still this file.
+            if not self.named(self.partial):
+                raise ProtectError("cannot save the clip: its file was changed while it was written")
+            os.rename(self.partial, self.name, src_dir_fd=self.dir_fd, dst_dir_fd=self.dir_fd)
+        if not self.named(self.name):
+            raise ProtectError("cannot save the clip: its file was changed while it was written")
+
+    def __exit__(self, *exc):
+        # What is left of it when it was not given its name; only if the
+        # name is still this file's.
+        try:
+            if self.named(self.partial):
+                os.unlink(self.partial, dir_fd=self.dir_fd)
+        except OSError:
+            pass
+        finally:
+            self.file.close()
+        return False
+
+
 SAVED_CLIP_PARTIAL = re.compile(r".+\.mp4\.(\d+)\.[0-9a-f]{8}\.part")
 
 
 def saved_clips_dir():
-    """The folder saved clips go to, made if need be: ours, and a real folder.
+    """The folder saved clips go to, made if need be, and opened.
+
+    Returns its path and an open descriptor of it; clips are written by
+    the descriptor, so the folder that was checked is the one written to.
 
     The videos folder may be anywhere the user dirs say. A folder someone
-    else owns, or a link to one, is refused: its owner could swap what is
-    written there. So is one that anybody may write in or rename away,
-    which is every folder on a drive mounted without permissions for all
-    (umask=000): such a drive has to be mounted for its user alone.
+    else owns, or a link to one, is refused, and so is one that a group
+    or anybody may write in: whoever can write there could swap what is
+    saved. That is every folder on a drive mounted without permissions
+    (umask=000 or 002): such a drive has to be mounted for its user alone.
+    The same goes for the folder above, where this one could be renamed
+    away and another put in its place.
     """
     folder = os.path.join(videos_dir(), SAVED_CLIPS_FOLDER)
     try:
         os.makedirs(folder, mode=0o700, exist_ok=True)
-        info = os.lstat(folder)
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ProtectError(f"cannot save to {folder}: it is a link, or not your own folder")
         raise ProtectError(f"cannot save to {folder}: {error.strerror or error}")
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-        raise ProtectError(f"cannot save to {folder}: it is a link, or not your own folder")
-    if info.st_mode & stat.S_IWOTH:
-        raise ProtectError(f"cannot save to {folder}: anyone may write there "
-                           "(a drive without permissions must be mounted for you alone)")
-    # Whoever may rename things in the folder above could put another in
-    # this one's place between this check and the writing.
     try:
-        above = os.stat(os.path.dirname(folder))
-    except OSError as error:
-        raise ProtectError(f"cannot save to {folder}: {error.strerror or error}")
-    open_to_all = above.st_mode & stat.S_IWOTH and not above.st_mode & stat.S_ISVTX
-    if above.st_uid not in (os.getuid(), 0) or open_to_all:
-        raise ProtectError(f"cannot save to {folder}: anyone may rename things in the folder it is in, "
-                           "or it is someone else's")
-    return folder
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid():
+            raise ProtectError(f"cannot save to {folder}: it is a link, or not your own folder")
+        if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise ProtectError(f"cannot save to {folder}: others may write there; make it yours alone "
+                               "(chmod go-w; a drive without permissions must be mounted for you alone)")
+        try:
+            above = os.stat(os.path.dirname(folder))
+        except OSError as error:
+            raise ProtectError(f"cannot save to {folder}: {error.strerror or error}")
+        shared = above.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not above.st_mode & stat.S_ISVTX
+        if above.st_uid not in (os.getuid(), 0) or shared:
+            raise ProtectError(f"cannot save to {folder}: others may rename things in the folder it is in, "
+                               "or it is someone else's")
+    except BaseException:
+        os.close(fd)
+        raise
+    return folder, fd
 
 
-def remove_partial_saves(folder, pid=None, older_than=None):
+def remove_partial_saves(folder_fd, pid=None, older_than=None):
     """Remove half-written saved clips: this process's, or old ones.
 
-    Only files named the way an export names its unfinished file.
+    Only files named the way an export names its unfinished file, in the
+    folder that is open as folder_fd.
     """
     try:
-        names = os.listdir(folder)
+        names = os.listdir(folder_fd)
     except OSError:
         return
     for name in names:
         match = SAVED_CLIP_PARTIAL.fullmatch(name)
         if not match:
             continue
-        path = os.path.join(folder, name)
         try:
-            info = os.lstat(path)
+            info = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode):
                 continue
             if (pid is not None and int(match.group(1)) == pid) or \
                     (older_than is not None and info.st_mtime < time.time() - older_than):
-                os.remove(path)
+                os.unlink(name, dir_fd=folder_fd)
         except OSError:
             pass
 
 
-def saved_clip_path(folder, name, start):
+def saved_clip_path(folder, name, start, folder_fd=None):
     """A file name not yet taken: the camera's name and the clip's start.
 
     The name comes from a console: only letters, digits, spaces, "-" and
@@ -3741,9 +3815,14 @@ def saved_clip_path(folder, name, start):
     safe = " ".join(safe.split())[:40].strip(" -_") or "Camera"
     base = f"{safe} {time.strftime('%Y-%m-%d %H.%M.%S', time.localtime(start))}"
     for n in range(1, 100):
-        path = os.path.join(folder, base + ("" if n == 1 else f" ({n})") + ".mp4")
-        if not os.path.lexists(path):
-            return path
+        file = base + ("" if n == 1 else f" ({n})") + ".mp4"
+        try:
+            os.stat(file if folder_fd is not None else os.path.join(folder, file), dir_fd=folder_fd,
+                    follow_symlinks=False)
+        except FileNotFoundError:
+            return os.path.join(folder, file)
+        except OSError:
+            pass
     raise ProtectError("that moment has been saved too many times; clear some out first")
 
 
@@ -3961,20 +4040,24 @@ class TimelineServer:
         camera_id, session = self.target(request)
         if hasattr(session, "footage"):     # demo mode's gaps
             session.footage(camera_id, start, end)
-        folder = saved_clips_dir()
-        # One at a time: two saves of one moment get two names, and a
-        # console is not asked for several long exports at once.
-        with self.save_lock:
-            self.saved_to = folder
-            remove_partial_saves(folder, older_than=SAVED_CLIP_DEADLINE)
-            path = saved_clip_path(folder, camera_name(request["uid"]), start)
-            try:
-                # Time in step with the stretch: a console trickling a
-                # short one does not hold every save up for the hour.
-                session.export(camera_id, start, end, quality, path, limit=SAVED_CLIP_MAX_BYTES,
-                               deadline=min(SAVED_CLIP_DEADLINE, max(CLIP_DEADLINE, int((end - start) * 6))))
-            except ClipTooLarge:
-                raise ProtectError("the clip is too large to save; try a shorter stretch")
+        folder, folder_fd = saved_clips_dir()
+        try:
+            # One at a time: two saves of one moment get two names, and a
+            # console is not asked for several long exports at once.
+            with self.save_lock:
+                self.saved_to = folder
+                remove_partial_saves(folder_fd, older_than=SAVED_CLIP_DEADLINE)
+                path = saved_clip_path(folder, camera_name(request["uid"]), start, folder_fd)
+                try:
+                    # Time in step with the stretch: a console trickling a
+                    # short one does not hold every save up for the hour.
+                    session.export(camera_id, start, end, quality, path, limit=SAVED_CLIP_MAX_BYTES,
+                                   deadline=min(SAVED_CLIP_DEADLINE, max(CLIP_DEADLINE, int((end - start) * 6))),
+                                   dir_fd=folder_fd)
+                except ClipTooLarge:
+                    raise ProtectError("the clip is too large to save; try a shorter stretch")
+        finally:
+            os.close(folder_fd)
         return {"path": path, "start": start, "end": end}
 
     def fetch(self, session, camera_id, start, end, quality, path):
@@ -4067,7 +4150,14 @@ class TimelineServer:
         shutil.rmtree(self.folder, ignore_errors=True)
         # A save cut off as the window closed: its half-written file goes.
         if self.saved_to:
-            remove_partial_saves(self.saved_to, pid=os.getpid())
+            try:
+                _, folder_fd = saved_clips_dir()
+            except ProtectError:
+                return
+            try:
+                remove_partial_saves(folder_fd, pid=os.getpid())
+            finally:
+                os.close(folder_fd)
 
 
 class Busy(ProtectError):

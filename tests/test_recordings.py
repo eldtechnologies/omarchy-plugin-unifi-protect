@@ -12,6 +12,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import ssl
 import subprocess
 import tempfile
@@ -512,7 +513,8 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         gate, taken = threading.Event(), []
 
         class Greedy:
-            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None):
+            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
+                       dir_fd=None):
                 taken.append(limit)
                 spend(40)
                 gate.wait(5)
@@ -591,7 +593,8 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
 
     def test_half_written_saves_are_cleared_away(self):
         server, out = self.timeline_server()
-        folder = h.saved_clips_dir()
+        folder, folder_fd = h.saved_clips_dir()
+        os.close(folder_fd)
         mine = os.path.join(folder, f"Door 2026-11-20 17.04.10.mp4.{os.getpid()}.0a1b2c3d.part")
         other = os.path.join(folder, "Door 2026-11-20 17.04.10.mp4.4194999.0a1b2c3d.part")
         old = os.path.join(folder, "Gate 2026-11-19 09.00.00.mp4.4194998.ffffffff.part")
@@ -652,14 +655,15 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         server, out = self.timeline_server()
 
         class Huge:
-            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None):
+            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
+                       dir_fd=None):
                 raise h.ClipTooLarge("the clip is too large to keep in memory; try a lower quality")
 
         server.session = lambda console_id: (self.console, Huge())
         start = (time.time() - 7200) // 60 * 60
         request = {"uid": f"nvr_{CAMERA}", "start": start, "end": start + 60, "quality": "low"}
         folder = tempfile.mkdtemp()
-        with mock.patch.object(h, "saved_clips_dir", lambda: folder):
+        with mock.patch.object(h, "saved_clips_dir", lambda: (folder, os.open(folder, os.O_RDONLY))):
             server.handle(dict(request, id="clip", op="clip"))
             server.handle(dict(request, id="save", op="save"))
         replies = self.replies(out)
@@ -671,21 +675,140 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         folder = os.path.join(helpers.VIDEOS, "UniFi Protect")
         shutil.rmtree(folder, ignore_errors=True)
         os.makedirs(helpers.VIDEOS, exist_ok=True)
+
+        def opened():
+            path, fd = h.saved_clips_dir()
+            os.close(fd)
+            return path
         try:
-            # Anyone may rename things in the folder above: refused...
-            os.chmod(helpers.VIDEOS, 0o777)
-            with self.assertRaisesRegex(h.ProtectError, "anyone may rename"):
-                h.saved_clips_dir()
+            # Anyone, or a group, may rename things in the folder above:
+            # refused...
+            for mode in (0o777, 0o775):
+                os.chmod(helpers.VIDEOS, mode)
+                with self.assertRaisesRegex(h.ProtectError, "others may rename"):
+                    h.saved_clips_dir()
             # ...unless it is sticky, like /tmp, where only one's own can be.
             os.chmod(helpers.VIDEOS, 0o1777)
-            self.assertEqual(h.saved_clips_dir(), folder)
+            self.assertEqual(opened(), folder)
             os.chmod(helpers.VIDEOS, 0o755)
-            os.chmod(folder, 0o777)
-            with self.assertRaisesRegex(h.ProtectError, "anyone may write"):
-                h.saved_clips_dir()
+            # The folder itself: nobody but its owner may write in it.
+            for mode in (0o777, 0o775, 0o770):
+                os.chmod(folder, mode)
+                with self.assertRaisesRegex(h.ProtectError, "others may write"):
+                    h.saved_clips_dir()
+            os.chmod(folder, 0o755)
+            self.assertEqual(opened(), folder)
         finally:
             os.chmod(helpers.VIDEOS, 0o755)
             shutil.rmtree(folder, ignore_errors=True)
+
+    def test_a_saved_clip_goes_to_the_folder_that_was_checked(self):
+        # The folder is renamed away while the console is still sending,
+        # and another put under its name: the clip is in the one that was
+        # opened, and nothing is written by the name.
+        server, out = self.timeline_server()
+        folder = os.path.join(helpers.VIDEOS, "UniFi Protect")
+        aside = folder + " moved"
+        for path in (folder, aside):
+            shutil.rmtree(path, ignore_errors=True)
+        real = h.NewFile.publish
+
+        def swap(new):
+            os.rename(folder, aside)
+            os.mkdir(folder)
+            real(new)
+        start = time.time() - 3600
+        try:
+            with mock.patch.object(h.NewFile, "publish", swap):
+                server.handle({"id": 1, "op": "save", "uid": f"nvr_{CAMERA}", "start": start,
+                               "end": start + 5, "quality": "low"})
+            self.assertTrue(self.replies(out)[1]["ok"], self.replies(out)[1])
+            self.assertEqual(os.listdir(folder), [])
+            self.assertEqual([name.endswith(".mp4") for name in os.listdir(aside)], [True])
+        finally:
+            for path in (folder, aside):
+                shutil.rmtree(path, ignore_errors=True)
+
+    def test_a_clip_is_the_file_that_was_written(self):
+        folder = tempfile.mkdtemp()
+        target = os.path.join(folder, "clip.mp4")
+
+        def plant(path):
+            os.remove(path)
+            with open(path, "w") as handle:
+                handle.write("planted")
+
+        def content(path):
+            with open(path, "rb") as handle:
+                return handle.read()
+        # Its unfinished file replaced before it gets its name: refused,
+        # and the stand-in is neither given the name nor removed.
+        with self.assertRaisesRegex(h.ProtectError, "changed while it was written"):
+            with h.NewFile(target) as new:
+                new.file.write(b"received")
+                planted = new.partial
+                plant(planted)
+                new.publish()
+        self.assertFalse(os.path.exists(target))
+        self.assertEqual(content(planted), b"planted")
+        os.remove(planted)
+        # Replaced as it gets its name: refused.
+        link = os.link
+
+        def late(src, dst, **where):
+            link(src, dst, **where)
+            plant(dst)
+        with mock.patch.object(h.os, "link", late):
+            with self.assertRaisesRegex(h.ProtectError, "changed while it was written"):
+                with h.NewFile(target) as new:
+                    new.file.write(b"received")
+                    new.publish()
+        os.remove(target)
+        # Left alone, by path or by an open folder: what was written, and
+        # nothing else left behind.
+        fd = os.open(folder, os.O_RDONLY)
+        for path, dir_fd in ((os.path.join(folder, "one.mp4"), None), (os.path.join(folder, "two.mp4"), fd)):
+            # Given its name through the descriptor: nothing is renamed.
+            with h.NewFile(path, dir_fd) as new, mock.patch.object(h.os, "rename", side_effect=AssertionError):
+                new.file.write(b"received")
+                new.publish()
+            self.assertEqual(content(path), b"received")
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertEqual(os.stat(path).st_nlink, 1)
+        os.close(fd)
+        self.assertEqual(sorted(os.listdir(folder)), ["one.mp4", "two.mp4"])
+        shutil.rmtree(folder)
+
+    def test_a_clip_is_renamed_where_it_cannot_be_linked(self):
+        # No hard links (FAT), or the name is taken: renamed, and only if
+        # the unfinished file is still the one that was written.
+        folder = tempfile.mkdtemp()
+        target = os.path.join(folder, "clip.mp4")
+        with open(target, "w") as handle:
+            handle.write("an older one")
+        with h.NewFile(target) as new:
+            new.file.write(b"received")
+            new.publish()
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), b"received")
+        with mock.patch.object(h.os, "link", side_effect=PermissionError(1, "no links here")):
+            with h.NewFile(target) as new:
+                new.file.write(b"again")
+                new.publish()
+            with open(target, "rb") as handle:
+                self.assertEqual(handle.read(), b"again")
+            with self.assertRaisesRegex(h.ProtectError, "changed while it was written"):
+                with h.NewFile(target) as new:
+                    new.file.write(b"received")
+                    os.remove(new.partial)
+                    with open(new.partial, "w") as handle:
+                        handle.write("planted")
+                    planted = new.partial
+                    new.publish()
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), b"again")
+        self.assertEqual(sorted(os.listdir(folder)), sorted(["clip.mp4", os.path.basename(planted)]))
+        shutil.rmtree(folder)
 
     def test_a_config_unreadable_for_a_moment_is_read_again(self):
         h.save_config(self.config)
@@ -710,14 +833,15 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         asked = {}
 
         class Slow:
-            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None):
+            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
+                       dir_fd=None):
                 asked.update(limit=limit, deadline=deadline)
                 h.write_atomic(path, MP4)
 
         server.session = lambda console_id: (self.console, Slow())
         folder = tempfile.mkdtemp()
         start = time.time() - 3600
-        with mock.patch.object(h, "saved_clips_dir", lambda: folder):
+        with mock.patch.object(h, "saved_clips_dir", lambda: (folder, os.open(folder, os.O_RDONLY))):
             server.handle({"id": 1, "op": "save", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 600,
                            "quality": "high"})
         shutil.rmtree(folder, ignore_errors=True)
@@ -789,7 +913,8 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         gate = threading.Lock()
 
         class Slow:
-            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None):
+            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
+                       dir_fd=None):
                 with gate:
                     state["running"] += 1
                     state["calls"] += 1
@@ -956,12 +1081,18 @@ class TimelineRules(unittest.TestCase):
         # `clip` (the panel's recordings) plays any demo event, as before
         # the timeline; only the timeline shows the gaps.
         session = h.DemoSession({"id": "nvr", "demo": True})
+        folder = tempfile.mkdtemp()
+        target = os.path.join(folder, "x.mp4")
         with mock.patch.object(h.shutil, "which", return_value="/usr/bin/ffmpeg"), \
-                mock.patch.object(h.subprocess, "run") as run, \
-                mock.patch.object(h.os, "chmod"), mock.patch.object(h.os, "replace"):
-            session.export(h.demo_camera_id("garden"), time.time() - 70, time.time() - 65, "low",
-                           os.path.join(h.RUNTIME_DIR, "x.mp4"))
+                mock.patch.object(h.subprocess, "run") as run:
+            session.export(h.demo_camera_id("garden"), time.time() - 70, time.time() - 65, "low", target)
         run.assert_called_once()
+        # ffmpeg is handed the open file, not a name in the folder.
+        command, options = run.call_args[0][0], run.call_args[1]
+        self.assertRegex(command[-1], r"^/proc/self/fd/\d+$")
+        self.assertEqual(options["pass_fds"], [int(command[-1].rsplit("/", 1)[1])])
+        self.assertEqual(os.listdir(folder), ["x.mp4"])
+        shutil.rmtree(folder)
 
 
 class ClipRules(unittest.TestCase):
