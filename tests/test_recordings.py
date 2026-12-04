@@ -752,13 +752,17 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         self.assertFalse(os.path.exists(target))
         self.assertEqual(content(planted), b"planted")
         os.remove(planted)
-        # Replaced as it gets its name: refused.
-        link = os.link
+        # Replaced as it gets its name, however it gets it: refused.
+        link, rename = os.link, os.rename
 
-        def late(src, dst, **where):
+        def late_link(src, dst, **where):
             link(src, dst, **where)
             plant(dst)
-        with mock.patch.object(h.os, "link", late):
+
+        def late_rename(src, dst, **where):
+            rename(src, dst, **where)
+            plant(dst)
+        with mock.patch.object(h.os, "link", late_link), mock.patch.object(h.os, "rename", late_rename):
             with self.assertRaisesRegex(h.ProtectError, "changed while it was written"):
                 with h.NewFile(target) as new:
                     new.file.write(b"received")
@@ -768,8 +772,7 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         # nothing else left behind.
         fd = os.open(folder, os.O_RDONLY)
         for path, dir_fd in ((os.path.join(folder, "one.mp4"), None), (os.path.join(folder, "two.mp4"), fd)):
-            # Given its name through the descriptor: nothing is renamed.
-            with h.NewFile(path, dir_fd) as new, mock.patch.object(h.os, "rename", side_effect=AssertionError):
+            with h.NewFile(path, dir_fd) as new:
                 new.file.write(b"received")
                 new.publish()
             self.assertEqual(content(path), b"received")
@@ -777,6 +780,25 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
             self.assertEqual(os.stat(path).st_nlink, 1)
         os.close(fd)
         self.assertEqual(sorted(os.listdir(folder)), ["one.mp4", "two.mp4"])
+        shutil.rmtree(folder)
+
+    def test_a_clip_is_named_through_its_descriptor_where_that_works(self):
+        folder = tempfile.mkdtemp()
+        probe = os.path.join(folder, "probe")
+        with open(probe, "wb") as handle:
+            try:
+                os.link(f"/proc/self/fd/{handle.fileno()}", probe + ".linked")
+            except OSError as error:
+                shutil.rmtree(folder)
+                self.skipTest(f"no linking by descriptor here: {error}")
+        # Nothing is renamed: the open file itself gets the name.
+        target = os.path.join(folder, "clip.mp4")
+        with h.NewFile(target) as new, mock.patch.object(h.os, "rename", side_effect=AssertionError):
+            new.file.write(b"received")
+            new.publish()
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), b"received")
+        self.assertEqual(sorted(os.listdir(folder)), ["clip.mp4", "probe", "probe.linked"])
         shutil.rmtree(folder)
 
     def test_a_clip_is_renamed_where_it_cannot_be_linked(self):
