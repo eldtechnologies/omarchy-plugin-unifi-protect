@@ -1,13 +1,16 @@
 """Alerts: matching, the WebSocket client, and the listener end to end."""
 
+import argparse
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import os
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -319,6 +322,36 @@ class AlertLog(unittest.TestCase):
         listener.save()
         self.assertEqual([a["id"] for a in listener.alerts], ["b"])
         self.assertEqual(sorted(os.listdir(h.ALERT_IMAGES_DIR)), ["new.jpg"])
+        os.remove(h.ALERTS_ACK_PATH)
+
+    def test_clear_works_when_the_runtime_directory_is_full(self):
+        # Something else filled the session's runtime directory: the ack
+        # cannot be written until the snapshots being cleared are gone.
+        os.makedirs(h.ALERT_IMAGES_DIR, exist_ok=True)
+        image = os.path.join(h.ALERT_IMAGES_DIR, "old.jpg")
+        open(image, "wb").close()
+        write = h.write_json
+
+        def full(path, value):
+            if os.path.exists(image):
+                raise OSError(28, "No space left on device", path)
+            write(path, value)
+        args = argparse.Namespace(ack=False, clear=True, notify=None, camera=None)
+        with mock.patch.object(h, "write_json", full):
+            h.cmd_alert(args)
+        self.assertFalse(os.path.exists(image))
+        self.assertIn("clearedSeq", h.read_ack())
+        # Still full after that: said plainly, where the panel can show it.
+        err = io.StringIO()
+        with mock.patch.object(h, "write_json", side_effect=OSError(28, "No space left on device",
+                                                                    h.ALERTS_ACK_PATH)), \
+                mock.patch.object(sys, "argv", ["eld-unifi-protect", "alert", "--clear"]), \
+                mock.patch.object(h.signal, "signal"), \
+                mock.patch.object(sys, "stderr", err), self.assertRaises(SystemExit) as stopped:
+            h.main()
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertIn(f"no space left in {h.RUNTIME_BASE}", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
         os.remove(h.ALERTS_ACK_PATH)
 
     def test_clear_and_seen_follow_the_monotonic_clock(self):
