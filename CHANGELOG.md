@@ -3,7 +3,16 @@
 All notable changes to this plugin. The version is set in `manifest.json`;
 `eld-unifi-protect --version` reads it from there.
 
-## 0.7.1 — 2026-12-03
+## 0.7.1 — 2026-12-04
+
+### Fixed
+
+- **Clear in the alert log did nothing when the session's runtime
+  directory was full** (something else had filled `/run/user/…`, which
+  is memory every program in the session shares). Clear now removes the
+  cleared alerts' snapshots first to make room, and if it still cannot
+  be done the alert log says why instead of staying silent. Any command
+  that runs out of room there now says so in one line.
 
 ### Security
 

@@ -192,8 +192,22 @@ Panel {
     }
   }
 
+  // Why Clear did nothing, when it did nothing: a full runtime directory.
+  property string alertsError: ""
   function clearAlerts() {
-    Quickshell.execDetached([root.cli, "alert", "--clear"])
+    if (clearProcess.running) return
+    root.alertsError = ""
+    clearProcess.running = true
+  }
+
+  Process {
+    id: clearProcess
+    running: false
+    command: [root.cli, "alert", "--clear"]
+    stderr: StdioCollector { id: clearErr }
+    onExited: function(exitCode) {
+      root.alertsError = exitCode === 0 ? "" : root.helperError(clearErr.text, "Could not clear the alerts")
+    }
   }
 
   function setArmed(camera, armed) {
@@ -1897,6 +1911,17 @@ Panel {
             id: alertsColumn
             width: alertsScroll.width
             spacing: Commons.Style.space(4)
+
+            Text {
+              visible: root.alertsError !== ""
+              width: parent.width
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              text: root.alertsError
+              color: root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Commons.Style.font.bodySmall
+            }
 
             Text {
               visible: root.logAlerts.length === 0

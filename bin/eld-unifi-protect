@@ -2317,22 +2317,35 @@ def cmd_events(args):
 def cmd_alert(args):
     prefs = load_prefs()
     if args.ack or args.clear:
-        with ack_lock():
-            ack = read_ack()
-            ack["ackedAt"], ack["ackedSeq"], ack["boot"] = time.time(), time.monotonic(), BOOT_ID
-            if args.clear:
-                ack["clearedAt"], ack["clearedSeq"] = ack["ackedAt"], ack["ackedSeq"]
-            write_json(ALERTS_ACK_PATH, ack)
+        def record():
+            with ack_lock():
+                ack = read_ack()
+                ack["ackedAt"], ack["ackedSeq"], ack["boot"] = time.time(), time.monotonic(), BOOT_ID
+                if args.clear:
+                    ack["clearedAt"], ack["clearedSeq"] = ack["ackedAt"], ack["ackedSeq"]
+                write_json(ALERTS_ACK_PATH, ack)
+        try:
+            record()
+        except OSError as error:
+            if not args.clear or error.errno != errno.ENOSPC:
+                raise
+            # The runtime directory is full, which the whole session shares.
+            # The snapshots of the alerts being cleared go anyway: without
+            # them there is room to say so.
+            prune_alert_images(set())
+            record()
         if args.clear:
             # The listener drops cleared alerts on its next save. If it isn't
             # running, nothing else writes the log, so empty it here.
-            lock = open(EVENTS_LOCK, "a")
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                return
-            write_json(ALERTS_PATH, {"updatedAt": time.time(), "alerts": [], "consoles": {}})
-            prune_alert_images(set())
+            with open(EVENTS_LOCK, "a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return
+                # The snapshots first: they make the room the log needs
+                # when the runtime directory is full.
+                prune_alert_images(set())
+                write_json(ALERTS_PATH, {"updatedAt": time.time(), "alerts": [], "consoles": {}})
         return
     if args.notify:
         refuse_in_demo()
@@ -5888,6 +5901,17 @@ def main():
         # Messages can quote the console; never let it reach the terminal raw
         # (escape sequences can retitle it or write to the clipboard).
         print(f"eld-unifi-protect: {clean_text(str(error), 'error', 1000)}", file=sys.stderr)
+        sys.exit(1)
+    except OSError as error:
+        if error.errno != errno.ENOSPC:
+            raise
+        # Seen when something else fills the runtime directory, which is
+        # memory the whole session shares: say so, not a traceback.
+        where = RUNTIME_BASE if str(error.filename or "").startswith(RUNTIME_BASE + os.sep) else \
+            (os.path.dirname(str(error.filename)) if error.filename else "a folder it writes to")
+        print(f"eld-unifi-protect: no space left in {clean_text(where, 'a folder', 200)}; "
+              "something has filled it (see what with: du -sh " + clean_text(where, '.', 200) + "/*)",
+              file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)
