@@ -473,12 +473,23 @@ ShellRoot {
   // ---- the helper, for stills, clips and the lanes ----
   property bool backendReady: false
   property var pendingReplies: ({})
+  property int pendingCount: 0
+  // Requests the helper has not answered yet. It answers or refuses each,
+  // so this is never reached with a helper that works; one that does not
+  // answer must not make the list grow for as long as the window is open.
+  readonly property int pendingMax: 256
   property int nextRequest: 1
 
   function ask(request, callback) {
     if (!backendReady) return
+    if (pendingCount >= pendingMax) {
+      // Not from within the asker: it may ask again when told.
+      Qt.callLater(callback, { ok: false, busy: true, error: "too many requests are waiting" })
+      return
+    }
     request.id = nextRequest++
     pendingReplies[request.id] = callback
+    pendingCount++
     backend.write(JSON.stringify(request) + "\n")
   }
 
@@ -486,8 +497,11 @@ ShellRoot {
     try {
       var reply = JSON.parse(line)
       var callback = pendingReplies[reply.id]
-      delete pendingReplies[reply.id]
-      if (callback) callback(reply)
+      if (callback) {
+        delete pendingReplies[reply.id]
+        pendingCount--
+        callback(reply)
+      }
     } catch (error) {
       // A tile that asked is gone (another page), or the line was not ours.
     }
@@ -519,6 +533,7 @@ ShellRoot {
       shell.backendReady = false
       backendSettled.stop()
       shell.pendingReplies = ({})
+      shell.pendingCount = 0
       if (shell.saving) {
         shell.saving = false
         shell.saveSaid("Could not save: the recordings helper stopped", true)
@@ -998,6 +1013,9 @@ ShellRoot {
           playback.stillAt = at
           // Not over a clip's own failure, which came after the drag.
           if (shell.scrubbing) playback.problem = ""
+        } else if (reply.busy) {
+          // Too much waiting just now: the next move of the pointer asks again.
+          playback.stillAsked = -1
         } else {
           // No picture from here: the one from elsewhere must not stand in.
           playback.stillPath = ""
