@@ -11,9 +11,11 @@ import http.server
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import ssl
+import sys
 import subprocess
 import tempfile
 import threading
@@ -702,6 +704,40 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
             os.chmod(helpers.VIDEOS, 0o755)
             shutil.rmtree(folder, ignore_errors=True)
 
+    def test_saved_clips_are_told_of_by_a_path_nobody_else_can_change(self):
+        # The path the user is told must keep meaning the folder written
+        # to: every folder on the way to it is checked, not only the last.
+        folder = os.path.join(helpers.VIDEOS, "UniFi Protect")
+        shutil.rmtree(folder, ignore_errors=True)
+        os.makedirs(helpers.VIDEOS, exist_ok=True)
+        above = os.path.dirname(helpers.VIDEOS)
+        mode = stat.S_IMODE(os.stat(above).st_mode)
+        elsewhere = tempfile.mkdtemp()
+        link = os.path.join(elsewhere, "videos")
+        try:
+            # A folder higher up where a group may rename things: refused.
+            os.chmod(above, 0o775)
+            with self.assertRaisesRegex(h.ProtectError, "others may rename things in " + re.escape(above)):
+                h.saved_clips_dir()
+            os.chmod(above, mode)
+            # A videos folder that is a link: the real path is what is
+            # opened and told of.
+            os.symlink(helpers.VIDEOS, link)
+            with mock.patch.object(h, "videos_dir", return_value=link):
+                path, fd = h.saved_clips_dir()
+            os.close(fd)
+            self.assertEqual(path, os.path.join(os.path.realpath(helpers.VIDEOS), "UniFi Protect"))
+            # A link put on the way after the path was worked out: refused,
+            # nothing is opened through it.
+            with mock.patch.object(h, "videos_dir", return_value=link), \
+                    mock.patch.object(h.os.path, "realpath", side_effect=lambda path: path):
+                with self.assertRaisesRegex(h.ProtectError, "it is a link"):
+                    h.saved_clips_dir()
+        finally:
+            os.chmod(above, mode)
+            shutil.rmtree(elsewhere, ignore_errors=True)
+            shutil.rmtree(folder, ignore_errors=True)
+
     def test_a_saved_clip_goes_to_the_folder_that_was_checked(self):
         # The folder is renamed away while the console is still sending,
         # and another put under its name: the clip is in the one that was
@@ -1013,6 +1049,43 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         # One sign-in for all of it.
         self.assertEqual(FakeConsole.logins, 1)
 
+    def test_requests_waiting_are_bounded(self):
+        # A console slow to export, and a window that keeps asking: past
+        # what may wait, a request is answered at once, and asked again.
+        server, out = self.timeline_server()
+        begun, go = threading.Event(), threading.Event()
+
+        def slow(request):
+            begun.set()
+            go.wait(10)
+            server.reply(request["id"], ok=True)
+        server.handle = slow
+        pool = h.ThreadPoolExecutor(max_workers=1)
+        try:
+            with mock.patch.dict(h.TIMELINE_WAITING, {"clip": 2}):
+                server.enqueue(pool, "clip", {"id": 1, "op": "clip", "serial": 1})
+                self.assertTrue(begun.wait(5))
+                server.enqueue(pool, "clip", {"id": 2, "op": "clip", "serial": 1})
+                server.enqueue(pool, "clip", {"id": 3, "op": "clip", "serial": 1})
+                self.assertEqual(list(self.replies(out)), [3])
+                self.assertTrue(self.replies(out)[3]["busy"])
+                # The playhead moves on: the one that had not begun is
+                # answered now, not when the slow one before it is done,
+                # and its place is free again.
+                server.note_serial({"serial": 2})
+                server.drop_superseded()
+                self.assertTrue(self.replies(out)[2]["superseded"])
+                self.assertEqual(server.waiting["clip"], 1)
+                server.enqueue(pool, "clip", {"id": 4, "op": "clip", "serial": 2})
+                self.assertEqual(sorted(self.replies(out)), [2, 3])
+        finally:
+            go.set()
+            pool.shutdown(wait=True)
+        replies = self.replies(out)
+        self.assertEqual(sorted(replies), [1, 2, 3, 4])
+        self.assertTrue(replies[1]["ok"] and replies[4]["ok"])
+        self.assertEqual(server.waiting["clip"], 0)
+
     def test_old_timeline_clips_are_pruned(self):
         folder = os.path.join(h.TIMELINE_DIR, "1", "clips")
         os.makedirs(folder)
@@ -1106,15 +1179,31 @@ class TimelineRules(unittest.TestCase):
         folder = tempfile.mkdtemp()
         target = os.path.join(folder, "x.mp4")
         with mock.patch.object(h.shutil, "which", return_value="/usr/bin/ffmpeg"), \
-                mock.patch.object(h.subprocess, "run") as run:
+                mock.patch.object(h, "run_media") as run:
             session.export(h.demo_camera_id("garden"), time.time() - 70, time.time() - 65, "low", target)
         run.assert_called_once()
         # ffmpeg is handed the open file, not a name in the folder.
         command, options = run.call_args[0][0], run.call_args[1]
         self.assertRegex(command[-1], r"^/proc/self/fd/\d+$")
         self.assertEqual(options["pass_fds"], [int(command[-1].rsplit("/", 1)[1])])
+        # Under the save lock: it has a time by which it is done.
+        self.assertLessEqual(options["timeout"], 60)
         self.assertEqual(os.listdir(folder), ["x.mp4"])
         shutil.rmtree(folder)
+
+    def test_a_media_tool_is_given_a_time_and_a_size(self):
+        # What it says of a failure is kept up to a few kilobytes...
+        noisy = [sys.executable, "-c", "import sys; sys.stderr.write('x' * 2_000_000); sys.exit(3)"]
+        with self.assertRaisesRegex(h.ProtectError, "the demo clip failed: x+$") as failed:
+            h.run_media(noisy, "the demo clip")
+        self.assertLessEqual(len(str(failed.exception)), h.MEDIA_SAID_BYTES + 100)
+        # ...one that hangs is stopped...
+        began = time.monotonic()
+        with self.assertRaisesRegex(h.ProtectError, "took too long"):
+            h.run_media([sys.executable, "-c", "import time; time.sleep(60)"], "the demo clip", timeout=0.3)
+        self.assertLess(time.monotonic() - began, 10)
+        # ...and one that works says nothing.
+        self.assertIsNone(h.run_media([sys.executable, "-c", "print('fine')"], "the demo clip"))
 
 
 class ClipRules(unittest.TestCase):
