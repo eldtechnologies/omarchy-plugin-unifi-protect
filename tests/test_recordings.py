@@ -591,14 +591,32 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         start = time.time() - 3600
         request = {"id": 1, "op": "save", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 5,
                    "quality": "low"}
+        real_stat = os.stat
+
+        def someone_elses(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            if path == "UniFi Protect" and kwargs.get("follow_symlinks") is False:
+                return mock.Mock(st_mode=info.st_mode, st_uid=info.st_uid + 1)
+            return info
         try:
-            server.handle(request)
+            # A link someone else put there would choose where clips go:
+            # refused, and nothing is written through it.
+            with mock.patch.object(h.os, "stat", someone_elses):
+                server.handle(request)
             reply = self.replies(out)[1]
             self.assertFalse(reply["ok"])
             self.assertIn("link", reply["error"])
             self.assertEqual(os.listdir(elsewhere), [])
+            # The user's own link is theirs to make: followed, and the
+            # path told is the real folder, with no link in it.
+            server.handle(dict(request, id=2))
+            reply = self.replies(out)[2]
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(os.path.dirname(reply["path"]), os.path.realpath(elsewhere))
+            self.assertEqual(os.listdir(elsewhere), [os.path.basename(reply["path"])])
         finally:
             os.remove(folder)
+            shutil.rmtree(elsewhere, ignore_errors=True)
 
     def test_half_written_saves_are_cleared_away(self):
         server, out = self.timeline_server()
@@ -734,11 +752,39 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
                 path, fd = h.saved_clips_dir()
             os.close(fd)
             self.assertEqual(path, os.path.join(os.path.realpath(helpers.VIDEOS), "UniFi Protect"))
-            # A link put on the way after the path was worked out: refused,
-            # nothing is opened through it.
-            with mock.patch.object(h, "videos_dir", return_value=link), \
-                    mock.patch.object(h.os.path, "realpath", side_effect=lambda path: path):
-                with self.assertRaisesRegex(h.ProtectError, "it is a link"):
+            # Nothing is made before the folder it would be made in has
+            # been checked: refused means nothing was left behind either.
+            shutil.rmtree(folder, ignore_errors=True)
+            os.chmod(helpers.VIDEOS, 0o777)
+            with self.assertRaisesRegex(h.ProtectError, "others may rename things in " + re.escape(helpers.VIDEOS)):
+                h.saved_clips_dir()
+            self.assertFalse(os.path.lexists(folder))
+            os.chmod(helpers.VIDEOS, 0o755)
+            # A link that points up and back down is walked, never taken
+            # on its word; one that leads through a folder others can
+            # write in is refused like any other way there.
+            loose = os.path.join(elsewhere, "loose")
+            os.mkdir(loose)
+            os.chmod(loose, 0o777)
+            os.mkdir(os.path.join(loose, "inner"))
+            for target, fine in ((os.path.join("..", os.path.basename(elsewhere), "videos"), True),
+                                 (os.path.join(loose, "inner"), False)):
+                hop = os.path.join(elsewhere, "hop")
+                os.symlink(target, hop)
+                with mock.patch.object(h, "videos_dir", return_value=hop):
+                    if fine:
+                        path, fd = h.saved_clips_dir()
+                        os.close(fd)
+                        self.assertEqual(path, os.path.join(os.path.realpath(helpers.VIDEOS), "UniFi Protect"))
+                    else:
+                        with self.assertRaisesRegex(h.ProtectError, "others may rename things in "
+                                                    + re.escape(os.path.realpath(loose))):
+                            h.saved_clips_dir()
+                os.remove(hop)
+            # Links without end are given up on.
+            os.symlink("round", os.path.join(elsewhere, "round"))
+            with mock.patch.object(h, "videos_dir", return_value=os.path.join(elsewhere, "round")):
+                with self.assertRaisesRegex(h.ProtectError, "is a link"):
                     h.saved_clips_dir()
         finally:
             os.chmod(above, mode)

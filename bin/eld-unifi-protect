@@ -438,8 +438,16 @@ def find_console(config, name):
     raise ProtectError(f"no console named {name!r}")
 
 
+# A uid ("<console>_<camera>") or a bare camera id, as given to a command.
+CAMERA_NAME_GIVEN = re.compile(r"(?:[A-Za-z0-9-]{1,64}_)?[A-Za-z0-9-]{1,64}")
+
+
 def resolve_camera(config, uid):
     """Split a "<console>_<camera>" uid into (Protect client, camera id)."""
+    # Whatever names a camera on a command line ends up in a request's
+    # path and in a file's name: only what a camera id can be gets there.
+    if not CAMERA_NAME_GIVEN.fullmatch(uid):
+        raise ProtectError("no such camera; see `eld-unifi-protect cameras`")
     console_id, sep, camera_id = uid.partition("_")
     if sep:
         for console in config["consoles"]:
@@ -4074,10 +4082,10 @@ class NewFile:
             # The name is taken (a clip fetched again), or the filesystem
             # has no hard links (FAT): renamed there, if still this file.
             if not self.named(self.partial):
-                raise ProtectError("cannot save the clip: its file was changed while it was written")
+                raise ProtectError("cannot save: the file was changed while it was written")
             os.rename(self.partial, self.name, src_dir_fd=self.dir_fd, dst_dir_fd=self.dir_fd)
         if not self.named(self.name):
-            raise ProtectError("cannot save the clip: its file was changed while it was written")
+            raise ProtectError("cannot save: the file was changed while it was written")
 
     def __exit__(self, *exc):
         # What is left of it when it was not given its name; only if the
@@ -4095,59 +4103,132 @@ class NewFile:
 SAVED_CLIP_PARTIAL = re.compile(r".+\.mp4\.(\d+)\.[0-9a-f]{8}\.part")
 
 
-def saved_clips_dir():
-    """The folder saved clips go to, made if need be, and opened.
+PRIVATE_FOLDER_LINKS = 16    # links followed on the way to a folder
 
-    Returns its path and an open descriptor of it; clips are written by
+
+def open_private_folder(folder, what="save to"):
+    """Open a folder files can be written to that nobody else can swap.
+
+    Returns its path and an open descriptor of it; files are written by
     the descriptor, so the folder that was checked is the one written to.
 
     The path returned is what the user is told, so it has to keep meaning
-    that folder. It is therefore the real path (the videos folder may be a
-    link to anywhere the user dirs say), and it is opened one folder at a
-    time from the root, never through a link: each folder on the way must
-    be the user's or root's, and not one where a group or anybody could
-    rename what is in it. Only the user and root can then put something
-    else under any part of that path.
+    that folder. The way there is walked from the root one folder at a
+    time, each opened inside the one before and never by its path. Every
+    folder passed through must be the user's or root's, and not one where
+    a group or anybody could rename what is in it; only the user and root
+    can then put something else under any part of the path. Nothing is
+    looked up, made or followed in a folder before that folder has been
+    checked:
 
-    The folder itself must be the user's own, not a link, and writable by
-    nobody else: whoever can write there could swap what is saved. That
-    is every folder on a drive mounted without permissions (umask=000 or
-    002): such a drive has to be mounted for its user alone.
+    - a folder that is missing is made (for the user alone) inside the
+      checked one;
+    - a link is followed only if it is the user's or root's, by reading
+      it and walking where it points by the same rules (the videos folder
+      may be a link to another drive). A link someone else put there is
+      refused: it would choose where the files go.
+
+    The path returned is the one walked, with no link in it.
+
+    The folder itself must be the user's own and writable by nobody else:
+    whoever can write there could swap what is saved. That is every folder
+    on a drive mounted without permissions (umask=000 or 002): such a
+    drive has to be mounted for its user alone.
     """
-    folder = os.path.join(os.path.realpath(videos_dir()), SAVED_CLIPS_FOLDER)
-    try:
-        os.makedirs(folder, mode=0o700, exist_ok=True)
-    except OSError as error:
-        raise ProtectError(f"cannot save to {folder}: {error.strerror or error}")
     me = os.getuid()
+    asked = os.path.abspath(folder)
+    todo = [part for part in asked.split("/") if part]
+    done, links = [], 0
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+
+    def from_root():
+        nonlocal fd
+        os.close(fd)
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        del done[:]
     try:
-        above = "/"
-        for part in [part for part in folder.split("/") if part]:
+        while todo:
+            above = "/" + "/".join(done)
             info = os.fstat(fd)
             shared = info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not info.st_mode & stat.S_ISVTX
             if info.st_uid not in (me, 0) or shared:
-                raise ProtectError(f"cannot save to {folder}: others may rename things in {above}, "
+                raise ProtectError(f"cannot {what} {asked}: others may rename things in {above}, "
                                    "a folder it is in, or that folder is someone else's")
+            part = todo.pop(0)
+            if part == "..":    # in a link's target: up one, walked again from the root
+                todo[:0] = done[:-1]
+                from_root()
+                continue
             try:
-                below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                try:
+                    below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
             except OSError as error:
-                if error.errno in (errno.ELOOP, errno.ENOTDIR):
-                    raise ProtectError(f"cannot save to {folder}: it is a link, or not your own folder")
-                raise ProtectError(f"cannot save to {folder}: {error.strerror or error}")
+                if error.errno not in (errno.ELOOP, errno.ENOTDIR):
+                    raise ProtectError(f"cannot {what} {asked}: {error.strerror or error}")
+                try:
+                    link = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                    target = os.readlink(part, dir_fd=fd) if stat.S_ISLNK(link.st_mode) else None
+                except OSError:
+                    target = None
+                links += 1
+                if target is None or link.st_uid not in (me, 0) or links > PRIVATE_FOLDER_LINKS:
+                    raise ProtectError(f"cannot {what} {asked}: {os.path.join(above, part)} is a link "
+                                       "that is not yours, or not a folder")
+                todo[:0] = [piece for piece in target.split("/") if piece and piece != "."]
+                if target.startswith("/"):
+                    from_root()
+                continue
             os.close(fd)
             fd = below
-            above = os.path.join(above, part)
+            done.append(part)
+        real = "/" + "/".join(done)
         info = os.fstat(fd)
         if info.st_uid != me:
-            raise ProtectError(f"cannot save to {folder}: it is a link, or not your own folder")
+            raise ProtectError(f"cannot {what} {real}: it is not your own folder")
         if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            raise ProtectError(f"cannot save to {folder}: others may write there; make it yours alone "
+            raise ProtectError(f"cannot {what} {real}: others may write there; make it yours alone "
                                "(chmod go-w; a drive without permissions must be mounted for you alone)")
     except BaseException:
         os.close(fd)
         raise
-    return folder, fd
+    return real, fd
+
+
+def saved_clips_dir():
+    """The folder saved clips go to, made if need be, and opened; (path, descriptor)."""
+    return open_private_folder(os.path.join(videos_dir(), SAVED_CLIPS_FOLDER))
+
+
+def write_private(path, data=None, source=None):
+    """Write a file where the user said (--output); returns the path it has.
+
+    By the rules for saved clips (open_private_folder, NewFile): the
+    folder is one nobody else can change things in, the file is new and
+    private, and the path returned is the file that was written. A folder
+    others can write in, /tmp for one, is refused.
+    """
+    name = os.path.basename(path)
+    if name in ("", ".", ".."):
+        raise ProtectError(f"cannot write {path}: give a file's name")
+    folder, fd = open_private_folder(os.path.dirname(os.path.abspath(path)), what="write to")
+    try:
+        with NewFile(os.path.join(folder, name), fd) as new:
+            if source is not None:
+                shutil.copyfileobj(source, new.file, 1024 * 1024)
+            else:
+                new.file.write(data)
+            new.publish()
+    except OSError as error:
+        raise ProtectError(f"cannot write {os.path.join(folder, name)}: {error.strerror or error}")
+    finally:
+        os.close(fd)
+    return os.path.join(folder, name)
 
 
 def remove_partial_saves(folder_fd, pid=None, older_than=None):
@@ -5343,10 +5424,13 @@ def save_console(config, existing, host, pin, key, name):
     consoles = config["consoles"]
     name = clean_text(name, default_console_name(config, existing), 40)
     taken = {c["id"] for c in consoles if c is not existing}
-    console_id = existing.get("id") if existing and existing.get("id") not in taken else slugify(name)
-    base, n = console_id, 2
-    while console_id in taken:
-        console_id, n = f"{base}-{n}", n + 1
+    # A console keeps its id. A new one gets an id that says nothing: ids
+    # are in command lines, which every local user can read, and the name
+    # ("Summer house") is not for them. (Consoles added by earlier versions
+    # keep the ids those made from their names.)
+    console_id = existing.get("id") if existing and existing.get("id") not in taken else None
+    while not console_id or console_id in taken:
+        console_id = "c" + secrets.token_hex(3)
     entry = {"id": console_id, "name": name, "host": host, "certSha256": pin}
     if existing and existing.get("id") == console_id and existing.get("certSha256") == pin:
         # A new key keeps the recordings login; a new certificate does not.
@@ -5449,7 +5533,10 @@ def normalize_host(host):
 
 def cmd_setup_probe(args):
     """Panel setup, step 1: reach the console and report its certificate."""
-    host = typed_host(args.host, load_config(keys=False))
+    # The panel sends the address on stdin: command lines are readable by
+    # every local user.
+    host = typed_host(args.host if args.host is not None else sys.stdin.readline(4096).strip(),
+                      load_config(keys=False))
     if not host:
         raise ProtectError("enter the console's address")
     try:
@@ -5474,9 +5561,16 @@ def cmd_setup_save(args):
     readable by every local user. An empty key keeps an existing console's
     key (to rename it or re-pin its certificate).
     """
-    key = sys.stdin.readline().strip()
-    # The panel sends the name on the next line, off the command line.
-    name = sys.stdin.readline().strip() or args.name or ""
+    key = sys.stdin.readline(4096).strip()
+    # The panel sends the name on the next line, then the address and the
+    # certificate's fingerprint: all off the command line.
+    name = sys.stdin.readline(4096).strip() or args.name or ""
+    if args.host is None:
+        args.host = sys.stdin.readline(4096).strip()
+    if args.pin is None:
+        args.pin = sys.stdin.readline(4096).strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", args.pin or ""):
+        raise ProtectError("the certificate's fingerprint is missing; start the setup again")
     host = typed_host(args.host, load_config(keys=False))
     if demo_on():
         raise ProtectError("demo mode is on; run `eld-unifi-protect demo off` first")
@@ -5777,6 +5871,8 @@ def cmd_logout(args):
 def cmd_recordings(args):
     config = require_config()
     uid = camera_uid(args.camera)
+    if not math.isfinite(args.hours) or not 0 < args.hours <= 24 * 31:
+        raise ProtectError("--hours is a number of hours, a month at the most")
     result = recordings_for(config, uid, hours=args.hours, motion=args.motion)
     if args.json:
         print(json.dumps(result))
@@ -5812,15 +5908,11 @@ def cmd_clip(args):
         raise ProtectError("event times must be numbers")
     clip = fetch_clip(config, uid, args.start, args.end, args.quality)
     if args.output:
-        # A new private file put in place: never written through a planted
-        # link, and an existing file's looser mode or other links are not kept.
+        # By the rules a saved clip is written by: a folder nobody else can
+        # change things in, a new private file, and the path told is the
+        # file that was written. Copied a piece at a time, not held whole.
         with open(clip["path"], "rb") as source:
-            data = source.read()
-        try:
-            write_atomic(os.path.abspath(args.output), data)
-        except OSError as error:
-            raise ProtectError(f"cannot write {args.output}: {error.strerror or error}")
-        clip["path"] = args.output
+            clip["path"] = write_private(args.output, source=source)
     if args.play:
         player = shutil.which("mpv")
         if not player:
@@ -5886,8 +5978,12 @@ def cmd_cameras(args):
 def cmd_snapshot(args):
     client, camera_id = resolve_camera(require_config(), args.camera)
     data = client.snapshot(camera_id, high_quality=args.high)
-    out = args.output or snapshot_path(args.camera)
-    write_atomic(out, data, mode=0o600)
+    if args.output:
+        print(write_private(args.output, data=data))
+        return
+    # Named for the camera that was found, not for what was typed.
+    out = snapshot_path(f"{client.console['id']}_{camera_id}")
+    write_atomic(out, data, mode=0o600, cache=True)
     print(out)
 
 
@@ -5898,7 +5994,7 @@ def cmd_watch(args):
     restarted shell can never leave it hammering the consoles.
     """
     parent = os.getppid()
-    interval = max(1.0, args.interval)
+    interval = min(3600.0, max(1.0, args.interval)) if math.isfinite(args.interval) else 3.0
     index = load_index()
     last_poll = 0.0
     cameras = previous_state().get("cameras", [])
@@ -5989,6 +6085,48 @@ def exec_mpv(player, command, title, target):
     os.execv(player, command)
 
 
+def play_live(player, command, title, url):
+    """mpv on a live stream, for as long as the relay it plays from is ours.
+
+    The player is given an address on this machine and reconnects to it
+    when the stream drops. Should the relay die, that port is free for any
+    local user to listen on, and the player could not tell: it would show
+    whatever is served there under the camera's name. So this process
+    stays as the player's parent and ends it once the relay that gave the
+    address is no longer running (known by the lock only this user's relay
+    can hold, never by the port).
+    """
+    relay = read_relay_info()
+    if not url.startswith("rtsp://127.0.0.1:") or not relay_alive(relay):
+        exec_mpv(player, command, title, url)   # demo mode's file: nothing to watch over
+    playlist = mpv_playlist(title, url)
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, playlist)
+    os.close(write_fd)
+    try:
+        child = subprocess.Popen(command, stdin=read_fd)
+    finally:
+        os.close(read_fd)
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, lambda *_: child.terminate())
+    while True:
+        try:
+            code = child.wait(2)
+            break
+        except subprocess.TimeoutExpired:
+            now = read_relay_info()
+            if relay_alive(now) and (now.get("pid"), now.get("started")) == (relay.get("pid"), relay.get("started")):
+                continue
+            child.terminate()
+            try:
+                code = child.wait(5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                code = child.wait()
+            break
+    sys.exit(code if code >= 0 else 1)
+
+
 def cmd_live(args):
     client, camera_id = resolve_camera(require_config(), args.camera)
     url = client.stream_url(camera_id, args.quality)
@@ -5996,7 +6134,7 @@ def cmd_live(args):
     if not player:
         raise ProtectError("mpv is not installed: omarchy pkg add mpv")
     title = args.title or camera_name(args.camera)
-    exec_mpv(player, mpv_command(player, args.sound == "on"), title, url)
+    play_live(player, mpv_command(player, args.sound == "on"), title, url)
 
 
 def cmd_open(args):
@@ -6368,6 +6506,28 @@ def private_dir_problem(path):
     return None
 
 
+def check_own_dirs():
+    """The config and state folders, where they exist, must be ours alone to write.
+
+    What is read back from them is trusted (which consoles, their pins,
+    which logins were rejected). They may be links (a dotfiles setup), but
+    what they lead to must be this user's folder, writable by nobody else.
+    """
+    for path in (CONFIG_DIR, STATE_DIR):
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise ProtectError(f"cannot use {path}: {error.strerror}")
+        if not stat.S_ISDIR(info.st_mode):
+            raise ProtectError(f"{path} is not a folder")
+        if info.st_uid != os.getuid():
+            raise ProtectError(f"{path} is not owned by you")
+        if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise ProtectError(f"{path} is writable by other users; make it yours alone (chmod go-w)")
+
+
 def check_runtime_dir():
     if not RUNTIME_BASE:
         raise ProtectError("XDG_RUNTIME_DIR is not set; it is needed for a private runtime directory")
@@ -6397,11 +6557,11 @@ def main():
     sub.add_parser("setup", help="add a console, or replace a console's key").set_defaults(func=cmd_setup)
     sub.add_parser("consoles", help="list configured consoles").set_defaults(func=cmd_consoles)
     p = sub.add_parser("setup-probe", help=argparse.SUPPRESS)
-    p.add_argument("host")
+    p.add_argument("host", nargs="?")
     p.set_defaults(func=cmd_setup_probe)
     p = sub.add_parser("setup-save", help=argparse.SUPPRESS)
-    p.add_argument("--host", required=True)
-    p.add_argument("--pin", required=True)
+    p.add_argument("--host")
+    p.add_argument("--pin")
     p.add_argument("--name")
     p.set_defaults(func=cmd_setup_save)
     p = sub.add_parser("remove", help="remove a console")
@@ -6544,6 +6704,7 @@ def main():
     args = parser.parse_args()
     try:
         check_runtime_dir()
+        check_own_dirs()
         args.func(args)
     except ProtectError as error:
         # Messages can quote the console; never let it reach the terminal raw
