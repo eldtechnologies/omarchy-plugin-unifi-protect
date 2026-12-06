@@ -130,6 +130,8 @@ RUNTIME_RESERVE_MAX = 512 * 1024 * 1024
 def runtime_room(size):
     """Raise unless size more bytes of pictures or video may go in the runtime directory."""
     info = os.statvfs(RUNTIME_DIR if os.path.isdir(RUNTIME_DIR) else RUNTIME_BASE)
+    if not info.f_blocks:   # no size to take a share of (a tmpfs without a limit)
+        return
     reserve = min(RUNTIME_RESERVE_MAX, max(RUNTIME_RESERVE_MIN, info.f_blocks * info.f_frsize // 8))
     if info.f_bavail * info.f_frsize - size < reserve:
         raise ProtectError("the session's runtime folder is nearly full: no more pictures or video are kept "
@@ -186,8 +188,8 @@ def run_tool(command, timeout, secret=None, keep=TOOL_SAID_BYTES, pass_fds=()):
     killed: the deadline covers what it started, too. Its output is read
     as it comes and dropped past keep. secret goes to its stdin (never a
     command line), which is otherwise closed. Should something it started
-    have got away with a pipe still open, the reading thread is left
-    behind, not waited for.
+    have got away with a pipe still open (a session of its own), the
+    reading thread is waited for two seconds and then left behind.
     """
     process = subprocess.Popen(command, stdin=subprocess.PIPE if secret is not None else subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds,
@@ -211,11 +213,17 @@ def run_tool(command, timeout, secret=None, keep=TOOL_SAID_BYTES, pass_fds=()):
     expired, deadline, pause = False, time.monotonic() + timeout, 0.001
     try:
         if secret is not None:
+            # A program that has gone already: an error here, never a
+            # signal (main() leaves SIGPIPE ignored, as Python sets it).
             try:
                 process.stdin.write(secret if isinstance(secret, bytes) else secret.encode())
-                process.stdin.close()
             except OSError:
                 pass
+            finally:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
         # Waited for without taking its exit status yet: its pid, and so
         # its session's, stays its own until the session has been killed.
         while os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
@@ -230,8 +238,9 @@ def run_tool(command, timeout, secret=None, keep=TOOL_SAID_BYTES, pass_fds=()):
         except OSError:
             pass
         code = process.wait()
+        patience = time.monotonic() + 2     # for both together
         for listener, stream in zip(listeners, (process.stdout, process.stderr)):
-            listener.join(2)
+            listener.join(max(0.0, patience - time.monotonic()))
             if not listener.is_alive():
                 stream.close()
     if expired:
@@ -438,21 +447,21 @@ def find_console(config, name):
     raise ProtectError(f"no console named {name!r}")
 
 
-# A uid ("<console>_<camera>") or a bare camera id, as given to a command.
-CAMERA_NAME_GIVEN = re.compile(r"(?:[A-Za-z0-9-]{1,64}_)?[A-Za-z0-9-]{1,64}")
-
-
 def resolve_camera(config, uid):
     """Split a "<console>_<camera>" uid into (Protect client, camera id)."""
     # Whatever names a camera on a command line ends up in a request's
-    # path and in a file's name: only what a camera id can be gets there.
-    if not CAMERA_NAME_GIVEN.fullmatch(uid):
-        raise ProtectError("no such camera; see `eld-unifi-protect cameras`")
+    # path and in a file's name: the console part must be a configured
+    # console's id (whatever letters an older version made it of), and
+    # only what a camera id can be gets there as the camera's.
     console_id, sep, camera_id = uid.partition("_")
     if sep:
         for console in config["consoles"]:
             if console["id"] == console_id:
+                if not CAMERA_ID.fullmatch(camera_id):
+                    raise ProtectError("no such camera; see `eld-unifi-protect cameras`")
                 return Protect(console, config), camera_id
+    if not CAMERA_ID.fullmatch(uid):
+        raise ProtectError("no such camera; see `eld-unifi-protect cameras`")
     # A bare camera id (older panels, scripts written by hand): find the
     # console that last listed it, preferring one where it is connected.
     listed = [c for c in previous_state().get("cameras", []) if c.get("id") == uid]
@@ -525,6 +534,7 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
         super().__init__(host, port, timeout=timeout, context=context)
         self._pin = pin
         self._raw = None
+        self._expired = False
         self._timer = threading.Timer(deadline, self._expire)
         self._timer.daemon = True
 
@@ -534,6 +544,8 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
         # socket.socket.shutdown, not SSLSocket.shutdown: the latter drops the
         # TLS layer first, after which reads would take plaintext straight
         # from TCP. This way the next read fails inside TLS.
+        # Before there is a socket, it is remembered: connect() then fails.
+        self._expired = True
         if self._raw is not None:
             try:
                 socket.socket.shutdown(self._raw, socket.SHUT_RDWR)
@@ -552,8 +564,13 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
     def connect(self):
         if not self._timer.is_alive() and not self._timer.finished.is_set():
             self._timer.start()
+        if self._expired:
+            raise TimeoutError("the time for this request is up")
         super().connect()
         self._raw = self.sock
+        if self._expired:   # it ran out, or the request was stopped, while connecting
+            self.sock.close()
+            raise TimeoutError("the time for this request is up")
         if self._pin:
             der = self.sock.getpeercert(binary_form=True)
             if hashlib.sha256(der).hexdigest() != self._pin:
@@ -1461,7 +1478,7 @@ ALERT_IMAGES_DIR = os.path.join(RUNTIME_DIR, "alerts")
 EVENT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 ALERT_IMAGE = re.compile(r"[A-Za-z0-9_-]{1,64}\.jpg")
 NOTIFY_EVERY = 60   # seconds; at most one notification per camera per minute
-NOTIFICATIONS_AWAITED = 8   # whose "Watch live" is still listened for, each on a bus connection
+NOTIFICATIONS_AWAITED = 8   # whose "Watch live" button is listened for, each on a bus connection
 CAPTURE_EVERY = 5   # seconds; at most one alert snapshot per camera
 CAPTURE_WAIT = 4    # seconds a notification waits for its picture
 CAPTURES_AT_ONCE = 2    # per console; a few more may wait their turn
@@ -2072,7 +2089,7 @@ class AlertListener:
         self.tasks = {}
         self.notify_enabled = True
         self.last_notified = {}      # camera uid -> time of its last notification
-        self.awaited = collections.deque()   # notifications shown, still listened to
+        self.listening = 0           # notifications whose button is being listened for
         self.last_captured = {}      # camera uid -> time of its last alert snapshot
         self.recent = {}             # camera uid -> times of its latest new alerts
         self.dirty = False           # alerts changed since the last save
@@ -2281,16 +2298,9 @@ class AlertListener:
         self.last_notified[camera["uid"]] = now
         console = next((c for c in self.config["consoles"] if c["id"] == console_id), None)
         try:
-            task = asyncio.get_running_loop().create_task(self.send_notification(console, camera, alert))
+            asyncio.get_running_loop().create_task(self.send_notification(console, camera, alert))
         except RuntimeError:
-            return  # no event loop (called outside the listener)
-        # Each waits up to an hour for its button, holding a connection to
-        # the bus: only the newest few do. An older one stays on screen;
-        # its button is no longer answered.
-        self.awaited = collections.deque(t for t in self.awaited if not t.done())
-        self.awaited.append(task)
-        while len(self.awaited) > NOTIFICATIONS_AWAITED:
-            self.awaited.popleft().cancel()
+            pass  # no event loop (called outside the listener)
 
     async def send_notification(self, console, camera, alert):
         # The snapshot taken for the alert log is the notification's picture.
@@ -2302,11 +2312,19 @@ class AlertListener:
         name = plain_text(camera["name"])
         summary = f"Doorbell at {name}" if alert["kind"] == "ring" else f"{what} at {name}"
         body = f"{plain_text(camera['consoleName'])} · {time.strftime('%H:%M', time.localtime(alert['start']))}"
+        # Each button listened for holds a connection to the bus for up to
+        # an hour: only so many are. Past that a notification is shown all
+        # the same, without the button.
+        listen = self.listening < NOTIFICATIONS_AWAITED
+        self.listening += listen
         # Straight to the notification service: nothing private in an argv.
         try:
-            chosen = await send_desktop_notification(summary, body, image, ["live", "Watch live"])
+            chosen = await send_desktop_notification(summary, body, image,
+                                                     ["live", "Watch live"] if listen else [])
         except (OSError, ProtectError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError):
             return
+        finally:
+            self.listening -= listen
         if chosen == "live" and shutil.which("omarchy-shell"):
             # Open the panel on this camera's live view.
             await asyncio.create_subprocess_exec(
@@ -3288,12 +3306,43 @@ def is_mp4(file, size):
     plays what a playlist inside names. So "it begins like an MP4" is not
     enough. The file must be MP4 boxes from end to end, the first of them
     ftyp, with the movie's own box (moov) among them, and must not end as
-    a ZIP does. (mpv is also told to read it as a movie and nothing else.)
+    a ZIP does.
+
+    That is the shape only. What makes it safe to play is that the players
+    this plugin starts read it as a movie or not at all: mpv is told so
+    (--demuxer=lavf) and the panel's player is FFmpeg. A clip written
+    where other players may find it is also opened by FFmpeg first
+    (opens_as_movie).
     """
     if size < 1024:
         return False
     kinds = mp4_boxes(file, size)
     return bool(kinds) and kinds[0] == b"ftyp" and b"moov" in kinds and not ends_as_zip(file, size)
+
+
+def opens_as_movie(file):
+    """Whether FFmpeg, told it is an MP4, finds a video stream in the open file.
+
+    For a clip that leaves the plugin's hands (saved to the videos folder,
+    or written with -o), where any player may open it later and decide for
+    itself what it is. The shape of the file (is_mp4) cannot settle that:
+    a file can be MP4 boxes from end to end, hold no movie a player can
+    read, and be an archive or a disc image as well, which a player then
+    falls back to. One that FFmpeg reads as a movie is what such players
+    take it for first. ffprobe does the reading, in a process of its own
+    and within a time, on the descriptor (no name is looked up).
+    """
+    probe = shutil.which("ffprobe")
+    if not probe:
+        raise ProtectError("a clip is checked with ffprobe before it is saved; install ffmpeg")
+    fd = file.fileno()
+    try:
+        code, out, _ = run_tool([probe, "-v", "error", "-protocol_whitelist", "file", "-f", "mov",
+                                 "-select_streams", "v", "-show_entries", "stream=codec_type",
+                                 "-of", "csv=p=0", f"/proc/self/fd/{fd}"], 30, keep=4096, pass_fds=[fd])
+    except (ToolTimeout, OSError):
+        return False
+    return code == 0 and b"video" in out
 
 
 class Stop:
@@ -3387,7 +3436,14 @@ class ProtectSession:
         self.login_error, self.login_rejected, self.session = None, False, None
         self.dead_tokens = set()     # sessions the console turned down
         rejected = None if fresh else load_rejected().get(console["id"])
-        if isinstance(rejected, dict) and rejected.get("user") == console.get("loginUser"):
+        self.login_failed_at, self.login_wait = None, 0   # for a long-lived process (the timeline)
+        until = rejected.get("until") if isinstance(rejected, dict) else None
+        if isinstance(until, (int, float)) and not isinstance(until, bool):
+            # A failure that could not be written beside the sessions (the
+            # runtime directory was full): kept here, for its while only.
+            if rejected.get("user") == console.get("loginUser") and 0 < until - time.time() <= LOGIN_RETRY_AFTER:
+                self.login_error = str(rejected.get("error") or "sign-in failed")
+        elif isinstance(rejected, dict) and rejected.get("user") == console.get("loginUser"):
             # A rejected password stays rejected, across reboots, until
             # `login` replaces it.
             self.login_error = str(rejected.get("error") or "the console rejected the login")
@@ -3410,21 +3466,31 @@ class ProtectSession:
         `login` (rejected) or for wait seconds (anything else).
         """
         self.login_error, self.login_rejected = message, bool(rejected)
+        # Held by this process whatever becomes of the files below.
+        self.login_failed_at, self.login_wait = time.monotonic(), wait
         if not self.persist:
             raise (LoginRejected if rejected else ProtectError)(message)
-        if rejected:
+        try:
             with sessions_lock():
-                set_rejected(self.console["id"], {"user": self.console.get("loginUser"),
-                                                  "error": message, "at": time.time()})
-            raise LoginRejected(message)
-        with sessions_lock():
-            sessions = load_sessions()
-            sessions[self.console["id"]] = {"failed": time.time(), "error": message, "rejected": rejected,
-                                            "wait": wait}
-            write_json(SESSIONS_PATH, sessions)
+                if rejected:
+                    set_rejected(self.console["id"], {"user": self.console.get("loginUser"),
+                                                      "error": message, "at": time.time()})
+                else:
+                    try:
+                        sessions = load_sessions()
+                        sessions[self.console["id"]] = {"failed": time.time(), "error": message,
+                                                        "rejected": rejected, "wait": wait}
+                        write_json(SESSIONS_PATH, sessions)
+                    except OSError:
+                        # The runtime directory is full: on disk instead,
+                        # so that other helpers hold back as well.
+                        set_rejected(self.console["id"], {"user": self.console.get("loginUser"),
+                                                          "error": message, "until": time.time() + wait})
+        except (OSError, ProtectError):
+            pass    # not written anywhere: this process still holds back
         raise (LoginRejected if rejected else ProtectError)(message)
 
-    def _send(self, method, path, body=None, params=None, headers=None, timeout=None, deadline=60):
+    def _send(self, method, path, body=None, params=None, headers=None, timeout=None, deadline=60, stop=None):
         url = path + ("?" + urllib.parse.urlencode(params, doseq=True) if params else "")
         headers = dict(headers or {})
         payload = None
@@ -3432,6 +3498,12 @@ class ProtectSession:
             payload = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
         conn = PinnedHTTPSConnection(self.name, self.port, self.pin, timeout or self.timeout, deadline)
+        if stop is not None:
+            # Before anything is sent: a stop reaches the request while it
+            # connects and while it waits for the console's first byte.
+            stop.watch(conn)
+            if stop.wanted:
+                raise Stopped()
         try:
             conn.request(method, url, body=payload, headers=headers)
             return conn, conn.getresponse()
@@ -3465,20 +3537,25 @@ class ProtectSession:
             self.fail_login("the console is limiting sign-ins after failed attempts; wait a few minutes",
                             rejected=False)
         if 400 <= status < 500:
-            # The console says the request itself is wrong: asking again
-            # the same way changes nothing, so it waits for `login`.
+            # The password or the account is what is wrong: asking again
+            # the same way changes nothing, so it waits for `login`. Any
+            # other answer (a console restarting says many things) waits
+            # a while, below.
             if status == 499 or b"MFA" in data or b"2fa" in data.lower():
                 self.fail_login("this account signs in with two-factor authentication; "
                                 "use a local account (Restrict to local access only)", rejected=True)
             if status in (401, 403):
                 self.fail_login("the console rejected the username or password", rejected=True)
-            self.fail_login(f"the console refused the sign-in (HTTP {status})", rejected=True)
         if status != 200:
             self.fail_login(f"sign-in failed: HTTP {status}", rejected=False)
         token = next((c.split(";", 1)[0].split("=", 1)[1] for c in cookies
                       if c.startswith("TOKEN=")), "")
         if not token:
             self.fail_login("the console signed in but sent no session cookie", rejected=False)
+        if token_expiry(token) < time.time() + 120:
+            # One that has all but run out would be replaced at the next
+            # request, and the next: a sign-in each time.
+            self.fail_login("the console gave a session that has already run out", rejected=False)
         self.session = {"token": token, "expires": token_expiry(token),
                         "user": self.console.get("loginUser"),
                         "csrf": response.headers.get("X-Updated-CSRF-Token")
@@ -3523,7 +3600,7 @@ class ProtectSession:
         except ProtectError:
             return False
 
-    def open(self, path, params=None, timeout=None, deadline=60):
+    def open(self, path, params=None, timeout=None, deadline=60, stop=None):
         """GET a recordings endpoint; returns (conn, response) with status 200.
 
         Signs in when there is no session or it has run out, and once more if
@@ -3540,7 +3617,9 @@ class ProtectSession:
                         self.login()
                     except ProtectError as error:
                         self.login_error = str(error)
-                        self.login_rejected = isinstance(error, LoginRejected)
+                        self.login_rejected = self.login_rejected or isinstance(error, LoginRejected)
+                        if self.login_failed_at is None:
+                            self.login_failed_at, self.login_wait = time.monotonic(), LOGIN_UNANSWERED_WAIT
                         raise
                     fresh = True    # signed in for this very request
                 session = self.session
@@ -3548,7 +3627,7 @@ class ProtectSession:
             if session.get("csrf"):
                 headers["X-CSRF-Token"] = session["csrf"]
             conn, response = self._send("GET", PRIVATE_API + path, params=params,
-                                        headers=headers, timeout=timeout, deadline=deadline)
+                                        headers=headers, timeout=timeout, deadline=deadline, stop=stop)
             if response.status == 401 and attempt == 0 and not fresh:
                 # A saved session the console no longer knows: once more,
                 # signed in anew.
@@ -3666,8 +3745,10 @@ class ProtectSession:
         return modes
 
     def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
-               dir_fd=None, stop=None):
-        """Write the recording between two times (seconds) to path as MP4.
+               dir_fd=None, stop=None, others=None):
+        """Write the recording between two times (seconds) to path as MP4; returns the path it has.
+
+        others: names to take should path be there by the end (NewFile).
 
         limit: the most bytes to write; the default is for clips kept in
         memory (the runtime dir). spend: called with each chunk's size
@@ -3683,15 +3764,17 @@ class ProtectSession:
             conn, response = self.open("/video/export", params={
                 "camera": camera_id, "start": int(start * 1000), "end": int(end * 1000),
                 "channel": CLIP_CHANNELS[quality]}, timeout=120,
-                deadline=deadline or clip_deadline(end - start))
+                deadline=deadline or clip_deadline(end - start), stop=stop)
         except NotFound:
             # What the console answers for a time it has no footage of.
             raise NoFootage("the console has no video for that time; is the camera recording it?")
+        except ProtectError:
+            if stop is not None and stop.wanted:    # cut while connecting or waiting
+                raise Stopped()
+            raise
         written = 0
         try:
-            if stop is not None:
-                stop.watch(conn)
-            with NewFile(path, dir_fd) as new:
+            with NewFile(path, dir_fd, others) as new:
                 out = new.file
                 while True:
                     # What has arrived, not a full buffer: a console that
@@ -3720,7 +3803,11 @@ class ProtectSession:
                 if not is_mp4(out, written):
                     raise NoFootage("the console sent no video for that time; "
                                     "is the camera recording it?")
+                # Saved where any player may open it: a movie to FFmpeg, too.
+                if dir_fd is not None and not opens_as_movie(out):
+                    raise ProtectError("what the console sent is not a movie a player can read; not saved")
                 new.publish()
+                return os.path.join(os.path.dirname(path), new.name) if dir_fd is not None else path
         except http.client.HTTPException:
             if stop is not None and stop.wanted:
                 raise Stopped()
@@ -3791,12 +3878,14 @@ class DemoSession:
             return handle.read()
 
     def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
-               dir_fd=None, stop=None):
+               dir_fd=None, stop=None, others=None):
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise ProtectError("demo mode needs ffmpeg")
         try:
-            with NewFile(path, dir_fd) as new:
+            if dir_fd is None:
+                runtime_room(16 * 1024 * 1024)      # the demo clip is a few MB
+            with NewFile(path, dir_fd, others) as new:
                 # Into the file already open, by its descriptor: ffmpeg is
                 # given no name in the folder to write to.
                 fd = new.file.fileno()
@@ -3804,6 +3893,7 @@ class DemoSession:
                            "-t", f"{min(end - start, 59):.1f}", "-c", "copy", "-f", "mp4",
                            f"/proc/self/fd/{fd}"], "the demo clip", timeout=60, pass_fds=[fd])
                 new.publish()
+                return os.path.join(os.path.dirname(path), new.name) if dir_fd is not None else path
         except OSError as error:
             raise ProtectError(f"cannot save the clip: {error}")
 
@@ -4054,8 +4144,11 @@ class NewFile:
     folder's own name, which could have come to mean another.
     """
 
-    def __init__(self, path, dir_fd=None):
+    def __init__(self, path, dir_fd=None, others=None):
+        """others: names to take in turn should the first be there by then;
+        given them, the file never replaces one that exists (a saved clip)."""
         self.dir_fd = dir_fd
+        self.others = others
         self.name = path if dir_fd is None else os.path.basename(path)
         # Its own name: two writers of one path must not share a file.
         self.partial = f"{self.name}.{os.getpid()}.{secrets.token_hex(4)}.part"
@@ -4079,6 +4172,8 @@ class NewFile:
 
     def publish(self):
         self.file.flush()
+        if self.others is not None:
+            return self.publish_new()
         try:
             # The open file itself is given the name, through its
             # descriptor: no name is looked up to find what to publish.
@@ -4091,6 +4186,29 @@ class NewFile:
             os.rename(self.partial, self.name, src_dir_fd=self.dir_fd, dst_dir_fd=self.dir_fd)
         if not self.named(self.name):
             raise ProtectError("cannot save: the file was changed while it was written")
+
+    def publish_new(self):
+        """Give the file a name nothing has, of self.name and then self.others."""
+        for name in [self.name, *self.others]:
+            try:
+                os.link(f"/proc/self/fd/{self.file.fileno()}", name, dst_dir_fd=self.dir_fd)
+            except FileExistsError:
+                continue    # taken since it was chosen (another process): the next
+            except OSError:
+                # No hard links here (FAT): renamed, to a name nothing has.
+                try:
+                    os.stat(name, dir_fd=self.dir_fd, follow_symlinks=False)
+                    continue
+                except FileNotFoundError:
+                    pass
+                if not self.named(self.partial):
+                    raise ProtectError("cannot save: the file was changed while it was written")
+                os.rename(self.partial, name, src_dir_fd=self.dir_fd, dst_dir_fd=self.dir_fd)
+            self.name = name
+            if not self.named(name):
+                raise ProtectError("cannot save: the file was changed while it was written")
+            return
+        raise ProtectError("that moment has been saved too many times; clear some out first")
 
     def __exit__(self, *exc):
         # What is left of it when it was not given its name; only if the
@@ -4111,7 +4229,7 @@ SAVED_CLIP_PARTIAL = re.compile(r".+\.mp4\.(\d+)\.[0-9a-f]{8}\.part")
 PRIVATE_FOLDER_LINKS = 16    # links followed on the way to a folder
 
 
-def open_private_folder(folder, what="save to"):
+def open_private_folder(folder, what="save to", make=True):
     """Open a folder files can be written to that nobody else can swap.
 
     Returns its path and an open descriptor of it; files are written by
@@ -4127,7 +4245,8 @@ def open_private_folder(folder, what="save to"):
     checked:
 
     - a folder that is missing is made (for the user alone) inside the
-      checked one;
+      checked one, unless make is false; should the walk then be refused
+      further on, what it made is removed again;
     - a link is followed only if it is the user's or root's, by reading
       it and walking where it points by the same rules (the videos folder
       may be a link to another drive). A link someone else put there is
@@ -4144,6 +4263,7 @@ def open_private_folder(folder, what="save to"):
     asked = os.path.abspath(folder)
     todo = [part for part in asked.split("/") if part]
     done, links = [], 0
+    made = []   # (descriptor of the folder, name made in it)
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
 
     def from_root():
@@ -4168,17 +4288,29 @@ def open_private_folder(folder, what="save to"):
                 try:
                     below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
                 except FileNotFoundError:
+                    if not make:
+                        raise ProtectError(f"cannot {what} {asked}: there is no folder "
+                                           f"{os.path.join(above, part)}")
                     try:
                         os.mkdir(part, 0o700, dir_fd=fd)
+                        made.append((os.dup(fd), part))
                     except FileExistsError:
                         pass
                     below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
             except OSError as error:
                 if error.errno not in (errno.ELOOP, errno.ENOTDIR):
                     raise ProtectError(f"cannot {what} {asked}: {error.strerror or error}")
+                # Whose it is and where it points are read from one and the
+                # same thing: the link is opened as itself, then asked both.
+                target = None
                 try:
-                    link = os.stat(part, dir_fd=fd, follow_symlinks=False)
-                    target = os.readlink(part, dir_fd=fd) if stat.S_ISLNK(link.st_mode) else None
+                    at = os.open(part, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                    try:
+                        link = os.fstat(at)
+                        if stat.S_ISLNK(link.st_mode):
+                            target = os.readlink("", dir_fd=at)
+                    finally:
+                        os.close(at)
                 except OSError:
                     target = None
                 links += 1
@@ -4201,7 +4333,17 @@ def open_private_folder(folder, what="save to"):
                                "(chmod go-w; a drive without permissions must be mounted for you alone)")
     except BaseException:
         os.close(fd)
+        # Refused: what this walk made on the way goes again, last first
+        # (only if still empty, and by the folder it was made in).
+        for parent, name in reversed(made):
+            try:
+                os.rmdir(name, dir_fd=parent)
+            except OSError:
+                pass
         raise
+    finally:
+        for parent, _ in made:
+            os.close(parent)
     return real, fd
 
 
@@ -4216,12 +4358,13 @@ def write_private(path, data=None, source=None):
     By the rules for saved clips (open_private_folder, NewFile): the
     folder is one nobody else can change things in, the file is new and
     private, and the path returned is the file that was written. A folder
-    others can write in, /tmp for one, is refused.
+    others can write in, /tmp for one, is refused. The folder has to be
+    there: none is made for a path that was typed.
     """
     name = os.path.basename(path)
     if name in ("", ".", ".."):
         raise ProtectError(f"cannot write {path}: give a file's name")
-    folder, fd = open_private_folder(os.path.dirname(os.path.abspath(path)), what="write to")
+    folder, fd = open_private_folder(os.path.dirname(os.path.abspath(path)), what="write to", make=False)
     try:
         with NewFile(os.path.join(folder, name), fd) as new:
             if source is not None:
@@ -4261,6 +4404,14 @@ def remove_partial_saves(folder_fd, pid=None, older_than=None):
             pass
 
 
+def saved_clip_names(name, start):
+    """The names a saved clip may take, the plain one first: 99 of them."""
+    safe = "".join(ch if ch.isalnum() or ch in " -_" else " " for ch in clean_text(name, "", 60))
+    safe = " ".join(safe.split())[:40].strip(" -_") or "Camera"
+    base = f"{safe} {time.strftime('%Y-%m-%d %H.%M.%S', time.localtime(start))}"
+    return [base + ("" if n == 1 else f" ({n})") + ".mp4" for n in range(1, 100)]
+
+
 def saved_clip_path(folder, name, start, folder_fd=None, taken=()):
     """A file name not yet taken: the camera's name and the clip's start.
 
@@ -4270,11 +4421,7 @@ def saved_clip_path(folder, name, start, folder_fd=None, taken=()):
     "_" of it reach the file name, so it can never name another folder or
     a hidden file.
     """
-    safe = "".join(ch if ch.isalnum() or ch in " -_" else " " for ch in clean_text(name, "", 60))
-    safe = " ".join(safe.split())[:40].strip(" -_") or "Camera"
-    base = f"{safe} {time.strftime('%Y-%m-%d %H.%M.%S', time.localtime(start))}"
-    for n in range(1, 100):
-        file = base + ("" if n == 1 else f" ({n})") + ".mp4"
+    for file in saved_clip_names(name, start):
         if os.path.join(folder, file) in taken:
             continue
         try:
@@ -4335,6 +4482,11 @@ class Workers:
                 thread.start()
             self.changed.notify()
             return True
+
+    def waiting(self):
+        """The items waiting, as they are right now."""
+        with self.changed:
+            return list(self.items)
 
     def withdraw(self, unwanted):
         """Take the waiting items unwanted(item) is true for out of the queue."""
@@ -4465,7 +4617,16 @@ class TimelineServer:
                 raise LoginRejected("no login for recordings on this console")
             session, made = self.sessions.get(console_id, (None, 0))
             failed = session is not None and getattr(session, "login_error", None)
-            if session is None or (failed and time.monotonic() - made > self.SESSION_RETRY):
+            # Tried anew only once its wait is over, by this process's own
+            # clock (the file that tells other helpers may not have been
+            # written); a rejected login waits for `login`, which changes
+            # the config and so clears these.
+            if failed:
+                since = getattr(session, "login_failed_at", None)
+                waited = time.monotonic() - (since if since is not None else made)
+                failed = (not getattr(session, "login_rejected", False)
+                          and waited > max(self.SESSION_RETRY, getattr(session, "login_wait", 0)))
+            if session is None or failed:
                 session = ProtectSession(console, self.config)
                 self.sessions[console_id] = (session, time.monotonic())
             return console, session
@@ -4482,6 +4643,7 @@ class TimelineServer:
         """
         with self.lock:
             stamp, demo = self.stamp(), demo_on()
+            gone = []
             if demo == self.demo and (demo or stamp == self.config_stamp):
                 return
             try:
@@ -4499,6 +4661,12 @@ class TimelineServer:
             self.config, self.config_stamp, self.demo = config or {"consoles": []}, stamp, demo
             self.sessions.clear()
             _key_cache.clear()
+            # Workers of consoles no longer configured go, with their
+            # threads: what waited there has no console to ask.
+            known = {console["id"] for console in self.config["consoles"]}
+            gone = [self.pools.pop(key) for key in list(self.pools) if key[1] not in known]
+        for pool in gone:
+            pool.close()
 
     def make(self, folder):
         """A private folder inside this server's own (private too)."""
@@ -4558,9 +4726,12 @@ class TimelineServer:
     @staticmethod
     def number(request, name):
         value = request.get(name)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        try:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ProtectError(f"{name} must be a number")
+            return float(value)
+        except OverflowError:   # an integer too long for a float
             raise ProtectError(f"{name} must be a number")
-        return float(value)
 
     @staticmethod
     def quality(request):
@@ -4628,18 +4799,20 @@ class TimelineServer:
         camera_id, session = self.target(request)
         if hasattr(session, "footage"):     # demo mode's gaps
             session.footage(camera_id, start, end)
-        stop, path = Stop(), None
+        path = None
         with self.lock:
             # A console is asked for one long export at a time; another
             # console's save does not wait for it.
             lock = self.save_locks.setdefault(request["uid"].partition("_")[0], threading.Lock())
-            self.saving[request.get("id")] = stop
+            # Its Stop was made when it was taken on (admit), so that a
+            # cancel finds it at any moment from then.
+            stop = self.saving.setdefault(request.get("id"), Stop())
         try:
             folder, folder_fd = saved_clips_dir()
             try:
                 with lock:
                     if stop.wanted:
-                        raise Cancelled("the save was cancelled")
+                        raise Cancelled("cancelled")
                     self.saved_to = folder
                     remove_partial_saves(folder_fd, older_than=SAVED_CLIP_DEADLINE)
                     with self.lock:
@@ -4651,13 +4824,19 @@ class TimelineServer:
                     try:
                         # Time in step with the stretch: a console trickling
                         # a short one does not hold its saves up for the hour.
-                        session.export(camera_id, start, end, quality, path, limit=SAVED_CLIP_MAX_BYTES,
-                                       deadline=min(SAVED_CLIP_DEADLINE, max(CLIP_DEADLINE, int((end - start) * 6))),
-                                       dir_fd=folder_fd, stop=stop)
+                        # Should the name be there by the end (another
+                        # window's save), the next is taken: nothing that
+                        # exists is ever replaced.
+                        names = saved_clip_names(camera_name(request["uid"]), start)
+                        later = names[names.index(os.path.basename(path)) + 1:]
+                        path = session.export(
+                            camera_id, start, end, quality, path, limit=SAVED_CLIP_MAX_BYTES,
+                            deadline=min(SAVED_CLIP_DEADLINE, max(CLIP_DEADLINE, int((end - start) * 6))),
+                            dir_fd=folder_fd, stop=stop, others=later) or path
                     except ClipTooLarge:
                         raise ProtectError("the clip is too large to save; try a shorter stretch")
                     except Stopped:
-                        raise Cancelled("the save was cancelled")
+                        raise Cancelled("cancelled")
             finally:
                 os.close(folder_fd)
         finally:
@@ -4716,7 +4895,8 @@ class TimelineServer:
                     with self.lock:
                         if is_serial(serial) and serial < self.serial:
                             raise Superseded()
-                        self.running_clips[token] = (serial if is_serial(serial) else None, stop, path, entry)
+                        self.running_clips[token] = (serial if is_serial(serial) else None, stop, path, entry,
+                                                     request["uid"], request.get("id"))
                     try:
                         if hasattr(session, "footage"):     # demo mode's gaps
                             session.footage(camera_id, start, end)
@@ -4747,9 +4927,12 @@ class TimelineServer:
                 except (ValueError, RecursionError):
                     continue
                 if isinstance(request, dict):
-                    self.note_serial(request)
-                    self.drop_superseded(self.clip_asked_for(request))
-                    self.admit(request)
+                    try:
+                        self.note_serial(request)
+                        self.drop_superseded(request)
+                        self.admit(request)
+                    except Exception:   # whatever a line holds, the next is read
+                        self.reply(request.get("id"), ok=False, error="unreadable request")
         finally:
             with self.lock:
                 pools = list(self.pools.values())
@@ -4802,7 +4985,16 @@ class TimelineServer:
             if pool is None and len(self.pools) < len(TIMELINE_WORKERS) * TIMELINE_CONSOLES:
                 pool = self.pools[(kind, console_id)] = Workers(self.handle, TIMELINE_WORKERS[kind],
                                                                 TIMELINE_WAITING[kind])
+        if kind == "save" and pool is not None:
+            with self.lock:
+                if request.get("id") in self.saving:    # an id in use: not twice
+                    pool = None
+                else:
+                    self.saving[request.get("id")] = Stop()
         if pool is None or not pool.offer(request):
+            if kind == "save" and pool is not None:
+                with self.lock:
+                    self.saving.pop(request.get("id"), None)
             self.reply(request.get("id"), ok=False, busy=True,
                        error="too many requests are waiting; try again in a moment")
 
@@ -4812,38 +5004,63 @@ class TimelineServer:
             pools = [pool for (of, _), pool in self.pools.items() if of == kind]
         return sum(pool.held() for pool in pools)
 
-    def drop_superseded(self, keep_path=None):
+    def drop_superseded(self, request=None):
         """End the clips the playhead has moved past, waiting or under way.
 
         Those waiting are taken out of their queue and answered; they
         would be skipped when their turn came, but behind slow exports that
-        turn is far off. Those being exported are stopped, their connection
-        cut: nobody will watch them, and they hold the workers the clip
-        now wanted needs. Not the one a newer request waits for (keep_path
-        is what the request just read asks for), nor one others wait on.
+        turn is far off.
+
+        One being exported is stopped, its connection cut, when the
+        request just read shows its camera has gone elsewhere: a clip for
+        the same camera, another stretch, after a later move. The window
+        asks for a camera's clip again only when it needs another one, so
+        nothing else says a running export is unwanted: after a move
+        within the same minute the window goes on waiting for it. Nor is
+        one stopped that another request waits on or is queued for.
         """
         with self.lock:
             serial = self.serial
             pools = [pool for (kind, _), pool in self.pools.items() if kind == "clip"]
-            stale = [stop for at, stop, path, entry in self.running_clips.values()
-                     if at is not None and at < serial and path != keep_path and entry[1] <= 1]
         for pool in pools:
-            for request in pool.withdraw(lambda r: is_serial(r.get("serial")) and r["serial"] < serial):
-                self.reply(request.get("id"), ok=False, superseded=True, error="superseded")
+            for waiting in pool.withdraw(lambda r: is_serial(r.get("serial")) and r["serial"] < serial):
+                self.reply(waiting.get("id"), ok=False, superseded=True, error="superseded")
+        if request is None or request.get("op") != "clip" or not is_serial(request.get("serial")):
+            return
+        wanted = self.clip_asked_for(request)
+        queued = {self.clip_asked_for(waiting) for pool in pools for waiting in pool.waiting()}
+        with self.lock:
+            stale = [stop for at, stop, path, entry, uid, _ in self.running_clips.values()
+                     if at is not None and at < request["serial"] and uid == request.get("uid")
+                     and path != wanted and path not in queued and entry[1] <= 1]
         for stop in stale:
             stop.now()
 
     def cancel(self, request):
-        """End a save the window no longer wants: waiting, or under way."""
-        wanted = request.get("save")
+        """End what the window no longer wants: {"save": id}, or {"request": id}.
+
+        A save, waiting or under way; or any request by its id, which the
+        window sends for one it has given up waiting for, so that what it
+        no longer counts is not held here either.
+        """
+        wanted = request.get("save", request.get("request"))
+        if not isinstance(wanted, (int, str)) or isinstance(wanted, bool):
+            self.reply(request.get("id"), ok=False, error="unknown request")
+            return
         with self.lock:
-            pools = [pool for (kind, _), pool in self.pools.items() if kind == "save"]
-            stop = self.saving.get(wanted) if isinstance(wanted, (int, str)) else None
-        for pool in pools:
-            for waiting in pool.withdraw(lambda r: r.get("id") == wanted):
-                self.reply(waiting.get("id"), ok=False, cancelled=True, error="the save was cancelled")
-        if stop is not None:
-            stop.now()
+            pools = list(self.pools.values())
+        withdrawn = [waiting for pool in pools for waiting in pool.withdraw(lambda r: r.get("id") == wanted)]
+        with self.lock:
+            stops = [self.saving.get(wanted)] + [stop for _, stop, _, _, _, request_id in
+                                                 self.running_clips.values() if request_id == wanted]
+            for waiting in withdrawn:
+                if waiting.get("op") == "save":
+                    self.saving.pop(wanted, None)
+        for waiting in withdrawn:
+            self.reply(waiting.get("id"), ok=False, cancelled=True, error="cancelled")
+        for stop in stops:
+            if stop is not None:
+                stop.now()
         self.reply(request.get("id"), ok=True)
 
     def cleanup(self):
@@ -5324,7 +5541,10 @@ def each_console(items, work, workers, seconds):
         deadline = time.monotonic() + seconds
 
         def one(item):
-            return work(item) if time.monotonic() < deadline else None
+            try:
+                return work(item) if time.monotonic() < deadline else None
+            except Exception:   # one camera's trouble is its own
+                return None
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
             return list(zip(group, pool.map(one, group)))
@@ -5921,6 +6141,9 @@ def cmd_clip(args):
         # change things in, a new private file, and the path told is the
         # file that was written. Copied a piece at a time, not held whole.
         with open(clip["path"], "rb") as source:
+            if not opens_as_movie(source):
+                raise ProtectError("what the console sent is not a movie a player can read; not written")
+            source.seek(0)
             clip["path"] = write_private(args.output, source=source)
     if args.play:
         player = shutil.which("mpv")
@@ -6091,6 +6314,7 @@ def exec_mpv(player, command, title, target):
     os.close(write_fd)
     os.dup2(read_fd, 0)
     os.close(read_fd)
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # the player's own business
     os.execv(player, command)
 
 
@@ -6103,17 +6327,30 @@ def play_live(player, command, title, url):
     whatever is served there under the camera's name. So this process
     stays as the player's parent and ends it once the relay that gave the
     address is no longer running (known by the lock only this user's relay
-    can hold, never by the port).
+    can hold, never by the port). It looks every two seconds: the time in
+    which the player could reach someone else's listener is cut to that,
+    not to nothing.
     """
-    relay = read_relay_info()
-    if not url.startswith("rtsp://127.0.0.1:") or not relay_alive(relay):
+    if not url.startswith("rtsp://127.0.0.1:"):
         exec_mpv(player, command, title, url)   # demo mode's file: nothing to watch over
+    relay = read_relay_info()
+    # The relay the address is on, running now: or no player at all.
+    if not relay_alive(relay) or not url.startswith(f"rtsp://127.0.0.1:{relay.get('port')}/"):
+        raise ProtectError("the stream relay stopped; try again")
     playlist = mpv_playlist(title, url)
     read_fd, write_fd = os.pipe()
     os.write(write_fd, playlist)
     os.close(write_fd)
+
+    def with_me():
+        # Should this process be killed outright, the player ends too.
+        try:
+            import ctypes
+            ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)     # PR_SET_PDEATHSIG
+        except Exception:
+            pass
     try:
-        child = subprocess.Popen(command, stdin=read_fd)
+        child = subprocess.Popen(command, stdin=read_fd, preexec_fn=with_me)
     finally:
         os.close(read_fd)
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -6591,7 +6828,8 @@ def check_runtime_dir():
 
 
 def main():
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    # Children are waited for by this helper itself, whatever it inherited.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     parser = argparse.ArgumentParser(prog="eld-unifi-protect", description=__doc__.splitlines()[0])
     parser.add_argument("--version", action="version", version=f"%(prog)s {plugin_version()}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -6766,6 +7004,14 @@ def main():
               "something has filled it (see what with: du -sh " + clean_text(where, '.', 200) + "/*)",
               file=sys.stderr)
         sys.exit(1)
+    except BrokenPipeError:
+        # `eld-unifi-protect cameras | head`: the reader has what it wanted.
+        # Nothing more is written, at exit either.
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.__stdout__.fileno())
+        except OSError:
+            pass
+        os._exit(141)
     except KeyboardInterrupt:
         sys.exit(130)
 

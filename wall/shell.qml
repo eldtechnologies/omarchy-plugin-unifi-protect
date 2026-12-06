@@ -526,7 +526,7 @@ ShellRoot {
   // How long an answer is waited for, in seconds, by kind of request: a
   // little past what the helper allows itself. A request it never answers
   // (a line it could not read) is given up on then, and its place freed.
-  readonly property var answerWithin: ({ save: 3700, clip: 1000, index: 600, still: 300, cancel: 30 })
+  readonly property var answerWithin: ({ save: 3700, clip: 900, index: 600, still: 300, cancel: 30 })
 
   // Returns the request's id, or 0 when it was not sent.
   function ask(request, callback) {
@@ -576,6 +576,8 @@ ShellRoot {
       for (var id in shell.pendingReplies)
         if (shell.pendingReplies[id].until < now) late.push(id)
       for (var i = 0; i < late.length; i++) {
+        // Given up on here: not held there either.
+        shell.ask({ op: "cancel", request: Number(late[i]) }, function(reply) { })
         try { shell.answer(late[i], { ok: false, error: "no answer from the recordings helper" }) } catch (error) { }
       }
     }
@@ -1348,6 +1350,11 @@ ShellRoot {
         if (reply.busy) {
           if (playback.fetchedAhead === next) playback.fetchedAhead = -1
           playback.busy()
+          return
+        }
+        if (reply.superseded || reply.cancelled) {
+          // Dropped for a move of the playhead: asked again when wanted.
+          if (playback.fetchedAhead === next) playback.fetchedAhead = -1
           return
         }
         if (!reply.ok) return

@@ -142,30 +142,32 @@ class Notifications(unittest.TestCase):
             with mock.patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": address}):
                 self.assertEqual(h.session_bus_path(), path)
 
-    def test_only_the_newest_notifications_are_listened_to(self):
-        # Each waits up to an hour for its button, holding a connection
-        # to the bus: a busy hour must not hold hundreds of them.
+    def test_every_alert_is_shown_but_only_so_many_buttons_are_listened_for(self):
+        # Each button listened for holds a connection to the bus for up to
+        # an hour: a busy hour must not hold hundreds. The cap is on the
+        # listening, never on the showing.
         listener = h.AlertListener()
         listener.config = {"consoles": []}
-        waiting = []
+        shown = []
 
-        async def shown(console, camera, alert):
-            waiting.append(camera["uid"])
-            await asyncio.sleep(3600)
+        async def send(summary, body, image="", actions=(), wait=3600):
+            shown.append(list(actions))
+            if actions:
+                await asyncio.sleep(3600)
 
         async def main():
-            listener.send_notification = shown
             with mock.patch.object(h, "session_bus_path", return_value="/bus"), \
+                    mock.patch.object(h, "send_desktop_notification", send), \
                     mock.patch.object(h, "NOTIFICATIONS_AWAITED", 3):
                 for n in range(10):
                     listener.notify("nvr", {"uid": f"nvr_{n}", "name": "Door", "consoleName": "NVR"},
                                     {"kind": "person", "start": 0})
-                await asyncio.sleep(0)
-                tasks = list(listener.awaited)
-                await asyncio.sleep(0)
-                self.assertEqual(len(tasks), 3)
-                self.assertEqual(len([t for t in asyncio.all_tasks() if not t.done()]) - 1, 3)
-                for task in tasks:
+                for _ in range(3):
+                    await asyncio.sleep(0)
+                self.assertEqual(len(shown), 10)
+                self.assertEqual(len([actions for actions in shown if actions]), 3)
+                self.assertEqual(listener.listening, 3)
+                for task in asyncio.all_tasks() - {asyncio.current_task()}:
                     task.cancel()
         asyncio.run(main())
 

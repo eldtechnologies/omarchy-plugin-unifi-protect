@@ -133,9 +133,15 @@ class Consoles(unittest.TestCase):
     def test_only_what_a_camera_id_can_be_names_a_camera(self):
         # A name given on a command line ends up in a request's path and
         # in a file's name.
-        for bad in ("nvr_../../../escaped", "nvr_/etc/passwd", "../x", "nvr_a/b", "nvr_a?b", "", "nvr_", "a" * 200):
+        for bad in ("nvr_../../../escaped", "nvr_/etc/passwd", "../x", "nvr_a/b", "nvr_a?b", "", "nvr_", "a" * 200,
+                    "nosuch_abc123"):
             with self.assertRaises(h.ProtectError, msg=bad):
                 h.resolve_camera(self.config, bad)
+        # A console's id is whatever it was given, by an older version
+        # too: "Stuga Åre" became stuga-åre.
+        config = {"consoles": [{"id": "stuga-åre", "name": "Stuga Åre", "host": "192.168.1.9", "apiKey": "k"}]}
+        client, camera_id = h.resolve_camera(config, "stuga-åre_abc123")
+        self.assertEqual((client.host, camera_id), ("192.168.1.9", "abc123"))
 
     def test_a_snapshot_is_named_for_the_camera_found(self):
         import argparse
