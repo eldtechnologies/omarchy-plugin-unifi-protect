@@ -47,10 +47,16 @@ Panel {
   //
   // This panel runs in the process that draws the bar and the lock screen.
   // A FileView reads a whole file before anything can look at its size, so
-  // nothing here is read that way, the helper's own files included: `head`
-  // hands over at most limit + 1 bytes, and a file longer than the limit
-  // counts as unreadable. The FileView only watches for changes
-  // (preload: false: it reads nothing).
+  // nothing here is read that way, the helper's own files included. A file
+  // longer than the limit counts as unreadable. The FileView only watches
+  // for changes (preload: false: it reads nothing). What the helper prints
+  // for the panel is bounded at its source (CappedOutput in the helper:
+  // 4 MiB for all a command prints, each answer far below).
+  //
+  // The size is asked first, in bytes, and nothing is read of a file past
+  // the limit; `head` then caps what is handed over should the file have
+  // grown meanwhile. A reader that has not ended in five seconds (a pipe
+  // at the path, a filesystem that hangs) is ended, and counts as failed.
   component BoundedFile: Item {
     id: file
     property string path: ""
@@ -63,7 +69,27 @@ Panel {
     function reload() {
       if (path === "") return
       if (reader.running) { again = true; return }
+      reader.done = false
       reader.running = true
+      watchdog.restart()
+    }
+
+    function finish(text) {
+      if (reader.done) return
+      reader.done = true
+      watchdog.stop()
+      if (text === null) file.failed()
+      else file.loaded(text)
+      if (file.again) { file.again = false; file.reload() }
+    }
+
+    Timer {
+      id: watchdog
+      interval: 5000
+      onTriggered: {
+        reader.running = false
+        file.finish(null)
+      }
     }
 
     onPathChanged: reload()
@@ -78,13 +104,11 @@ Panel {
 
     Process {
       id: reader
-      command: ["head", "-c", String(file.limit + 1), "--", file.path]
+      property bool done: true
+      command: ["sh", "-c", 'test -f "$1" && test "$(stat -c %s -- "$1")" -le "$2" && exec head -c "$2" -- "$1"',
+                "sh", file.path, String(file.limit)]
       stdout: StdioCollector { id: collected }
-      onExited: function(exitCode) {
-        if (exitCode === 0 && collected.text.length <= file.limit) file.loaded(collected.text)
-        else file.failed()
-        if (file.again) { file.again = false; file.reload() }
-      }
+      onExited: function(exitCode) { file.finish(exitCode === 0 ? collected.text : null) }
     }
   }
 
@@ -655,6 +679,12 @@ Panel {
         var clip = JSON.parse(clipOut.text)
         root.clipError = ""
         root.playingClip = { start: clip.start, end: clip.end, eventStart: eventStart, eventEnd: eventEnd }
+        // A clip the helper keeps in its own folder, or nothing.
+        if (!/^\/[^\n\r]{1,300}\/eld-unifi-protect\/clips\/[0-9a-f]{24}\.mp4$/.test(String(clip.path))
+            || String(clip.path).indexOf(root.runtimeDir + "/clips/") !== 0) {
+          root.clipError = "Unexpected answer from the helper"
+          return
+        }
         player.source = "file://" + clip.path
         player.play()
       } catch (error) {
@@ -1228,8 +1258,9 @@ Panel {
   // 960 x 120000, half a gigabyte, in the process that draws the lock
   // screen. Stretch with both sides of sourceSize given never enlarges
   // and fits the picture inside the box, so what is decoded is at most
-  // box x (3/4 box) pixels. Filling or fitting the tile is then done by
-  // sizing the item. (The helper also refuses pictures of such shapes.)
+  // box x box pixels. Filling or fitting the tile is then done by sizing
+  // the item. (The helper also refuses pictures of such shapes, and all
+  // but sequential JPEGs, which alone decode to a small size cheaply.)
   component Picture: Item {
     id: picture
     property alias source: decoded.source
@@ -1243,7 +1274,7 @@ Panel {
       id: decoded
       anchors.centerIn: parent
       fillMode: Image.Stretch
-      sourceSize: Qt.size(picture.box, Math.round(picture.box * 3 / 4))
+      sourceSize: Qt.size(picture.box, picture.box)
       asynchronous: true
       readonly property real fit: implicitWidth > 0 && implicitHeight > 0
         ? (picture.fill ? Math.max(picture.width / implicitWidth, picture.height / implicitHeight)

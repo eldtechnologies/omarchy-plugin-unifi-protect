@@ -625,7 +625,14 @@ class Pictures(unittest.TestCase):
         # decoder finds it, past fill bytes, stray bytes and a comment
         # that itself looks like a small frame's header.
         self.assertFalse(h.is_complete_jpeg(self.jpeg(959, 65500, sof=0xC2)))
-        self.assertTrue(h.is_complete_jpeg(self.jpeg(1920, 1080, sof=0xC2)))
+        # Only the kinds a camera sends: sequential, grey or colour. A
+        # progressive or arithmetic-coded one makes the decoder hold the
+        # whole picture whatever size it is shown at.
+        self.assertTrue(h.is_complete_jpeg(self.jpeg(1920, 1080, sof=0xC1)))
+        for kind in (0xC2, 0xC3, 0xC9, 0xCA):
+            self.assertFalse(h.is_complete_jpeg(self.jpeg(1920, 1080, sof=kind)), kind)
+        cmyk = self.jpeg(1920, 1080).replace(b"\x07\x80\x03", b"\x07\x80\x04", 1)
+        self.assertFalse(h.is_complete_jpeg(cmyk))
         decoy = b"\xff\xfe" + (21).to_bytes(2, "big") + b"\xff\xc0\x00\x11\x08\x00\x10\x00\x10" + bytes(10)
         for before in (b"\xff\xff\xff", b"stray", decoy, b"\xff\x00"):
             self.assertFalse(h.is_complete_jpeg(self.jpeg(959, 65500, before=before)), before)

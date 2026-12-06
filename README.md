@@ -380,7 +380,8 @@ side and capped at 5 minutes. They are kept in memory (the runtime
 directory), at most 25 clips or 600 MB with the one being fetched (300 MB
 at most), and are gone at logout, when the console is removed, or at
 reboot. Pictures and clips are only kept there while an eighth of the
-runtime directory stays free for the rest of your session.
+runtime directory (at least 64 MB, at most 512 MB) stays free for the
+rest of your session; `eld-unifi-protect doctor` says when it does not.
 
 ```bash
 eld-unifi-protect login nvr                       # username, password prompt
@@ -390,8 +391,10 @@ eld-unifi-protect clip "Front Door" --start 1791811452 --end 1791811470 -o door.
 ```
 
 `-o` (and `snapshot -o`) writes a new file only you can read, into a folder
-of your own: one that others can write in, `/tmp` for one, is refused, by
-the rules the timeline's saved clips follow.
+of your own that is already there: one that others can write in, `/tmp`
+for one, is refused, by the rules the timeline's saved clips follow.
+Saving a clip, here or in the timeline, needs `ffprobe` (part of ffmpeg):
+the clip is checked to be a movie before it is written.
 
 A camera's name typed on a command line can be read by other users of the
 machine while the command runs. Where that matters, give the camera's id

@@ -31,33 +31,46 @@ the source before installing. In short, this plugin:
 - keeps fetched recordings in memory only (the runtime directory, mode
   0700), deleted at logout, when the console is removed, and at reboot.
   Pictures and clips are written there only while an eighth of that
-  directory (which your whole session shares) stays free.
+  directory (which your whole session shares) stays free, at least 64 MB
+  and at most 512 MB.
   A recording reaches disk only where you ask: `clip -o`, and `S` in the
   timeline, which saves a clip to `UniFi Protect` in your videos folder
   (a file only you can read). Every such destination must be a folder of
   your own that nobody else can write in, reached through folders nobody
   else can rename things in; a link on the way is followed only if it is
   yours or root's. Saved clips are yours: logout, removing a console and
-  uninstalling never delete them;
+  uninstalling never delete them. The config and state folders, which
+  the helper reads back and trusts, must be yours and writable by nobody
+  else; the folders above them (your home) are not checked;
 - carries video over TLS through a local relay that listens on 127.0.0.1
   only, serves only your own user, requires a per-session token, never
   hands players the console's stream alias, and refuses to redirect them
   anywhere else;
 - treats everything a console sends as untrusted: sizes, times and shapes
   are checked, text is shown as plain text and stripped of terminal escape
-  sequences. A clip must be an MP4 from its first byte to its last before
-  it is kept or played, and mpv is told to read it as a movie only;
-- **decodes a console's media inside the shell process in three places**:
+  sequences. A clip must have the shape of an MP4 from its first byte to
+  its last before it is kept or played, and the players the plugin starts
+  read it as a movie or not at all (mpv is told to; the panel's player is
+  FFmpeg). A clip saved to disk must also open as a movie in FFmpeg
+  first. That is as far as it goes: what another player later makes of a
+  saved file is that player's doing;
+- **decodes a console's media inside the shell process in four places**:
   the panel's live view (the camera's video stream), the panel's recordings
-  view (an event's clip, an MP4 file the console sent) and every picture
-  (snapshots, thumbnails, alert pictures; JPEG). A fault in Qt's or
-  FFmpeg's decoders there would take the bar and the lock screen with it.
-  Pictures are decoded within a fixed number of pixels whatever their
-  shape, and only for tiles on screen. The camera wall and the timeline
-  run in a process of their own, and the pop-out players are mpv;
-- stops live view when the session locks (Hyprland is asked every few
-  seconds while something plays): the panel leaves it, the wall and the
-  timeline stop their streams and mute;
+  view (an event's clip, an MP4 file the console sent), every picture in
+  the panel (snapshots, thumbnails, alert pictures; JPEG), and the alert
+  picture in a notification, which Omarchy's own notification code shows.
+  A fault in Qt's or FFmpeg's decoders there would take the bar and the
+  lock screen with it. Only sequential JPEGs of a bounded size and shape
+  are let through, which decode to a small size with little memory beyond
+  the result; the panel decodes them within a fixed number of pixels and
+  never enlarges them, and the camera grid holds pictures only for tiles
+  in view. The camera wall and the timeline run in a process of their
+  own, and the pop-out players are mpv;
+- stops live view when the session locks, within a few seconds (Hyprland
+  is asked every three while something plays; without `hyprctl` nothing
+  is stopped): the panel leaves it, the wall and the timeline stop their
+  streams and mute. The pop-out players are mpv windows of their own and
+  keep playing;
 - keeps camera and console names, event times, stream URLs and secrets out
   of command lines, which other local users can read: they travel on stdin,
   in the environment (private to you), or to the notification service over

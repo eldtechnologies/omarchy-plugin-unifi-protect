@@ -703,14 +703,24 @@ ShellRoot {
 
   // What the helper wrote for this window, read within a size: `head`
   // hands over no more, where a FileView would read the file whole.
+  // Without its config within a few seconds there is no window to show.
+  Timer {
+    interval: 5000
+    running: true
+    onTriggered: if (!wallConfig.read) Qt.quit()
+  }
+
   Process {
     id: wallConfig
     readonly property int limit: 4 * 1024 * 1024
+    property bool read: false
     running: (Quickshell.env("ELD_UNIFI_PROTECT_WALL") || "") !== ""
-    command: ["head", "-c", String(limit + 1), "--", Quickshell.env("ELD_UNIFI_PROTECT_WALL") || ""]
+    command: ["sh", "-c", 'test -f "$1" && test "$(stat -c %s -- "$1")" -le "$2" && exec head -c "$2" -- "$1"',
+              "sh", Quickshell.env("ELD_UNIFI_PROTECT_WALL") || "", String(limit)]
     stdout: StdioCollector { id: wallConfigText }
     onExited: function(exitCode) {
-      if (exitCode !== 0 || wallConfigText.text.length > limit) { Qt.quit(); return }
+      if (exitCode !== 0) { Qt.quit(); return }
+      read = true
       try {
         var data = JSON.parse(wallConfigText.text)
         shell.snapshotDir = data.snapshotDir || ""
@@ -755,7 +765,7 @@ ShellRoot {
       id: decoded
       anchors.centerIn: parent
       fillMode: Image.Stretch
-      sourceSize: Qt.size(picture.box, Math.round(picture.box * 3 / 4))
+      sourceSize: Qt.size(picture.box, picture.box)
       asynchronous: true
       cache: false
       readonly property real fit: implicitWidth > 0 && implicitHeight > 0
@@ -868,10 +878,12 @@ ShellRoot {
       interval: 3000
       onTriggered: {
         player.stop()
-        // Twice in a row: the URL itself may be stale (the relay restarted
-        // with a new port and token). Ask the helper for a fresh one rather
-        // than knocking on a port that is no longer ours.
-        if (stream.failures >= 2 && shell.cli !== "" && stream.uid !== "" && !refresh.running) {
+        // The helper is asked before any reconnecting: the relay may have
+        // stopped (or restarted with a new port and token), and the port
+        // it had is then anybody's to listen on. An address is only tried
+        // again once the helper has said the relay behind it is running.
+        if (shell.cli !== "" && stream.uid !== "") {
+          if (refresh.running) return
           refresh.forKey = stream.key
           refresh.stale = stream.playUrl
           refresh.command = [shell.cli, "stream", stream.uid, "--quality", stream.quality]
@@ -891,7 +903,11 @@ ShellRoot {
         // The view moved on to another camera meanwhile: not ours to use.
         if (forKey !== stream.key) return
         var fresh = refreshOut.text.trim()
-        if (exitCode === 0 && fresh.indexOf("rtsp://127.0.0.1:") === 0 && fresh !== stale)
+        if (exitCode !== 0) {
+          // No word from the helper: nothing is reconnected to; later.
+          stream.counted = false
+          stream.failed("")
+        } else if (/^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(fresh) && fresh !== stale)
           shell.setFreshUrl(forKey, fresh)      // playUrl changes and starts it
         else
           stream.start()
