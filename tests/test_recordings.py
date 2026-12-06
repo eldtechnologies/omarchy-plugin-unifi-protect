@@ -592,6 +592,52 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         self.assertFalse(self.replies(out)["c4"]["found"])
         self.assertEqual((server.stops, server.running_clips, server.clip_locks), ({}, {}, {}))
 
+    def test_cancelled_means_nothing_was_kept(self):
+        # A cancel that comes once the file has its name is too late: the
+        # save is answered as done, never "cancelled" with the file there.
+        server, out = self.timeline_server()
+        folder = tempfile.mkdtemp()
+        start = time.time() - 3600
+        save = {"op": "save", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 5, "quality": "low"}
+        real = h.NewFile.publish
+
+        def publish_then_cancel(new):
+            real(new)
+            server.cancel({"id": "late", "op": "cancel", "save": 1})
+        try:
+            with mock.patch.object(h, "saved_clips_dir", lambda: (folder, os.open(folder, os.O_RDONLY))):
+                with mock.patch.object(h.NewFile, "publish", publish_then_cancel):
+                    server.stops[1] = h.Stop()
+                    server.handle(dict(save, id=1))
+                self.assertTrue(self.replies(out)[1]["ok"], self.replies(out)[1])
+                self.assertEqual(os.listdir(folder), [os.path.basename(self.replies(out)[1]["path"])])
+                # One that comes just before is in time: nothing is kept.
+                real_check = h.opens_as_movie
+
+                def cancel_during_check(file):
+                    server.cancel({"id": "early", "op": "cancel", "save": 2})
+                    return real_check(file)
+                with mock.patch.object(h, "opens_as_movie", cancel_during_check):
+                    server.stops[2] = h.Stop()
+                    server.handle(dict(save, id=2, start=start + 60, end=start + 65))
+                self.assertTrue(self.replies(out)[2]["cancelled"])
+                self.assertEqual(len(os.listdir(folder)), 1)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def test_a_sign_in_is_not_begun_without_time_to_finish(self):
+        # With little of the request's time left the password is not
+        # sent only to be cut off, which would count as a failed sign-in.
+        session = h.ProtectSession(self.console, self.config)
+        with self.assertRaisesRegex(h.ProtectError, "too slow"):
+            session.open("/events", deadline=h.LOGIN_NEEDS - 1)
+        self.assertEqual(FakeConsole.logins, 0)
+        self.assertIsNone(session.login_error)
+        self.assertNotIn("nvr", h.load_sessions())
+        conn, _ = session.open("/events", deadline=60)
+        conn.finish()
+        self.assertEqual(FakeConsole.logins, 1)
+
     def test_a_stop_cuts_every_connection_of_its_request(self):
         stop = h.Stop()
         conns = [mock.Mock() for _ in range(3)]

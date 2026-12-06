@@ -42,8 +42,9 @@ ShellRoot {
     freshUrls = copy
   }
   // When the helper last said the relay behind an address is running: for
-  // every address at once when this window's config was written (it is
-  // read at once), and for one camera's each time the helper is asked.
+  // every address at once as the last thing before it wrote this window's
+  // config (its own time, in the config; none there means not vouched
+  // for), and for one camera's each time the helper is asked.
   // The relay stays up at least a minute after the helper has looked, so
   // an address may be connected to for half of that; past it, the helper
   // is asked first (Stream.connect).
@@ -749,7 +750,10 @@ ShellRoot {
         shell.timeline = data.timeline === true
         shell.playbackQuality = data.playbackQuality || "low"
         shell.consoleNames = data.consoles || {}
-        shell.vouchedAtStart = Date.now()
+        // The helper's time, never later than now; without one, nothing
+        // is taken as vouched for.
+        shell.vouchedAtStart = typeof data.vouchedAt === "number" && data.vouchedAt > 0
+          ? Math.min(Date.now(), data.vouchedAt * 1000) : 0
         shell.cameras = data.cameras || []
         if (shell.timeline && typeof data.at === "number") shell.seekTo(data.at, true)
       } catch (error) {
@@ -933,11 +937,16 @@ ShellRoot {
     }
 
     // The helper answers in seconds; one that has not in half a minute is
-    // ended, and the tile tries again later.
+    // ended, and the tile tries again later. One that could not even be
+    // started (the plugin's files replaced under an open window) gives no
+    // answer either: counted as a failure here, so the tile tries again.
     Timer {
       id: refreshWait
       interval: 30000
-      onTriggered: if (refresh.running) refresh.signal(9)
+      onTriggered: {
+        if (refresh.running) refresh.signal(9)
+        else { stream.counted = false; stream.failed("") }
+      }
     }
 
     Process {
@@ -958,9 +967,11 @@ ShellRoot {
         if (exitCode === 0 && /^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(fresh)) {
           // The helper has just seen to the relay behind this address.
           shell.vouchedAt[forKey] = Date.now()
-          if (fresh !== stale) shell.setFreshUrl(forKey, fresh)   // playUrl changes and starts it
+          // Against the address in use now, not the one asked about: a
+          // twin tile's answer may have changed it meanwhile.
+          if (fresh !== stream.playUrl) shell.setFreshUrl(forKey, fresh)   // playUrl changes and starts it
           else stream.start()
-        } else if (exitCode === 0 && fresh === stale && fresh.indexOf("file:///") === 0) {
+        } else if (exitCode === 0 && fresh === stream.playUrl && fresh.indexOf("file:///") === 0) {
           stream.start()        // demo mode's file
         } else {
           // No word from the helper, or none that is an address of ours:

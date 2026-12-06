@@ -24,7 +24,8 @@ came out of the two.
   most, where it had the quarter of an hour whatever it was. (A save
   keeps six times its length, between a quarter of an hour and an hour.)
   That time is for the whole of it: a sign-in on the way and a second
-  try are given what is left, not the whole again.
+  try are given what is left, not the whole again, and a sign-in is not
+  begun with under twenty seconds left.
   A save can be cancelled from the timeline (click "Saving…"), and one
   console's save no longer waits for another's.
 - **One slow console no longer holds up the others:** timeline requests,
@@ -33,8 +34,10 @@ came out of the two.
   asks for its lanes per console and not again while the last answer is
   awaited, and the lanes are answered within a time whatever the console
   does. A request the helper has not answered in its time is given up on
-  and cancelled there: taken out of its queue, or stopped wherever its
-  work is (waiting for a lock, connecting, or reading from the console).
+  and cancelled there: taken out of its queue, or stopped in its work
+  (waiting for a clip's or a save's lock, connecting, or reading from
+  the console; a sign-in under way is let finish first, a minute at the
+  most, and a clip that has its file by then is kept).
   Clips being fetched have a budget per console within the whole, so one
   console sending much and slowly uses up its own part only.
 - **Pictures cannot be made to cost gigabytes.** A narrow picture (say
@@ -81,11 +84,11 @@ came out of the two.
   remembered, and an open timeline sent the password again each minute.
   The failure is kept by the process and, if the runtime directory is
   full, on disk instead.
-- **The panel reads no file whole,** nor does the helper its own. The
-  helper's state files are read by the panel only up to a limit (their
-  size is asked first), within five seconds;
-  what a command prints for the panel has an end (4 MiB), and so has each
-  answer to the timeline (2 MiB).
+- **The panel reads no file whole,** nor does the helper its own JSON
+  files. The helper's state files are read by the panel only up to a
+  limit (their size is asked first), within five seconds; what a command
+  prints for the panel has an end (4 MiB), and so has each answer to the
+  timeline (2 MiB).
 - **Every tool the helper runs for its result** (ImageMagick, ffmpeg,
   ffprobe, secret-tool, hyprctl) runs within a time that also covers what
   it starts, with a cap on output kept. A request's budget of 90 seconds
@@ -98,7 +101,8 @@ came out of the two.
   another user could then listen on: the pop-out player is ended within
   a few seconds of its relay stopping, and the wall and timeline connect
   to an address only within half a minute of the helper having seen to
-  the relay behind it; later than that (after a failure, after the
+  the relay behind it (by the helper's own time, also for the addresses
+  a window opens with); later than that (after a failure, after the
   session was locked, for a tile made later) they ask the helper first.
 - **New consoles get an id that says nothing** (ids are in command
   lines), and the panel's setup sends the console's address and

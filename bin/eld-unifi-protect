@@ -2289,6 +2289,8 @@ class AlertListener:
             # arrive before any of them does.
             self.capturing[console_id] = self.capturing.get(console_id, 0) + 1
             picture = asyncio.ensure_future(self.take_picture(console, camera, alert))
+            self.notifying.add(picture)     # held until done, whatever becomes of this task
+            picture.add_done_callback(self.notifying.discard)
             # The notification waits a moment for its picture, never
             # longer: a console slow with snapshots (they can take minutes
             # to fail) must not hold back the news, its own or another's.
@@ -3091,6 +3093,7 @@ def sessions_lock():
     return file_lock(os.path.join(RUNTIME_DIR, "sessions.lock"), SESSIONS_THREAD_LOCK)
 LOGIN_RETRY_AFTER = 600   # seconds before helpers try a rejected login again
 LOGIN_UNANSWERED_WAIT = 60  # after a sign-in the console did not answer through
+LOGIN_NEEDS = 20            # seconds a sign-in is given at the least; with fewer left it is not begun
 RECORDINGS_DIR = os.path.join(RUNTIME_DIR, "recordings")
 CLIPS_DIR = os.path.join(RUNTIME_DIR, "clips")
 CLIP_PAD = 3                # seconds of context either side of an event
@@ -3688,7 +3691,8 @@ class ProtectSession:
         UniFi OS locks accounts out after a burst of those.
 
         deadline is for all of it, by the clock: a sign-in on the way and a
-        second try are given what is left of it, not the whole again.
+        second try are given what is left of it, not the whole again. A
+        sign-in is not begun with less than LOGIN_NEEDS seconds left.
         """
         started = time.monotonic()
 
@@ -3700,6 +3704,11 @@ class ProtectSession:
                     raise (LoginRejected if self.login_rejected else ProtectError)(self.login_error)
                 fresh = False
                 if not self.session or self.session.get("expires", 0) < time.time() + 60:
+                    if deadline - (time.monotonic() - started) < LOGIN_NEEDS:
+                        # Too little of the request's time is left to sign
+                        # in: the password is not sent only to be cut off,
+                        # which would count as a sign-in that failed.
+                        raise ProtectError("the console was too slow to answer; try again")
                     try:
                         self.login(within=left())
                     except ProtectError as error:
@@ -3893,6 +3902,10 @@ class ProtectSession:
                 # Saved where any player may open it: a movie to FFmpeg, too.
                 if dir_fd is not None and not opens_as_movie(out):
                     raise ProtectError("what the console sent is not a movie a player can read; not saved")
+                # The last moment it can be called off: once it has its
+                # name it is kept, and answered as saved.
+                if stop is not None and stop.wanted:
+                    raise Stopped()
                 new.publish()
                 return os.path.join(os.path.dirname(path), new.name) if dir_fd is not None else path
         except http.client.HTTPException:
@@ -4822,7 +4835,10 @@ class TimelineServer:
                 result = self.save(request, stop)
             else:
                 raise ProtectError("unknown request")
-            if stop.wanted:     # cut on the way: whatever came of it is not an answer
+            # Lanes or a still cut on the way are not an answer. A clip or
+            # a save that has its file by now was not stopped in time: it
+            # is there, and is answered so.
+            if stop.wanted and op in ("index", "still"):
                 raise Stopped()
             self.reply(request_id, ok=True, **result)
         except Stopped:
@@ -5046,7 +5062,7 @@ class TimelineServer:
             entry[1] += 1
         try:
             # Waiting for another request's export of this very clip: a
-            # cancel, or the playhead moving on, is heard here too.
+            # cancel is heard here too.
             while not entry[0].acquire(timeout=0.25):
                 if stop.wanted:
                     raise Stopped()
@@ -5214,12 +5230,16 @@ class TimelineServer:
     def cancel(self, request):
         """End a request the window no longer wants: {"save": id}, or {"request": id}.
 
-        Wherever it is. One waiting is taken out of its queue and answered.
-        One being worked on is stopped: its Stop was made when it was
-        taken on, every connection made for it is cut, and it looks at the
-        Stop between its steps and while it waits for a lock; it is then
-        answered as cancelled. The window sends this for a save the user
-        cancels, and for any request it has given up waiting for.
+        One waiting is taken out of its queue and answered. One being
+        worked on is stopped: its Stop was made when it was taken on, every
+        connection made for it is cut, and it looks at the Stop between
+        its steps and while it waits for a clip's or a save's lock; it is
+        then answered as cancelled. Not at once in two places: a sign-in
+        under way (its own, or another request's it waits for) is let
+        finish, a minute at the most, and a clip being checked just
+        before it is kept. One that has its file by then is answered as
+        done. The window sends this for a save the user cancels, and for
+        any request it has given up waiting for.
         """
         wanted = request.get("save", request.get("request"))
         if not isinstance(wanted, (int, str)) or isinstance(wanted, bool):
@@ -5257,10 +5277,6 @@ class Busy(ProtectError):
 
 class Superseded(Exception):
     """A clip asked for before the playhead moved again."""
-
-
-class Cancelled(ProtectError):
-    """A save the window asked to end."""
 
 
 def cmd_timeline_serve(args):
@@ -6885,6 +6901,26 @@ def open_wall(args, timeline):
     tiles = [resolved.get(camera["uid"]) or dict(camera, error="the console was too slow to answer")
              for camera in cameras]
 
+    # The window connects to these addresses without asking again, for a
+    # while after `vouchedAt`. That is this helper's own word, given last
+    # of all: the addresses were made over some time (a console may have
+    # been slow to answer), and the relay stays up only a minute after it
+    # was last looked to. So the relay is looked to once more here, and
+    # every address must be on it; otherwise nothing is vouched for (0),
+    # and the window asks for each address before it connects.
+    vouched = 0
+    addresses = [tile[key] for tile in tiles for key in ("grid", "focus")
+                 if isinstance(tile.get(key), str) and tile[key].startswith("rtsp://")]
+    if addresses:
+        try:
+            with RELAY_START_LOCK, relay_guard():
+                relay = _ensure_relay()
+            if all(address.startswith(f"rtsp://127.0.0.1:{relay['port']}/{relay['token']}/")
+                   for address in addresses):
+                vouched = time.time()
+        except (ProtectError, OSError, KeyError):
+            pass
+
     # The URLs embed per-camera access tokens: keep the file private.
     wall_config = TIMELINE_CONFIG if timeline else WALL_CONFIG
     write_json(wall_config, {
@@ -6901,6 +6937,7 @@ def open_wall(args, timeline):
         # The timeline: recordings beside live, and where to start.
         "timeline": timeline,
         "at": at,
+        "vouchedAt": vouched,
         "playbackQuality": getattr(args, "playback_quality", "low"),
         "consoles": {c["id"]: c["name"] for c in config["consoles"]},
     })
