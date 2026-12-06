@@ -142,6 +142,36 @@ class Notifications(unittest.TestCase):
             with mock.patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": address}):
                 self.assertEqual(h.session_bus_path(), path)
 
+    def test_only_the_newest_notifications_are_listened_to(self):
+        # Each waits up to an hour for its button, holding a connection
+        # to the bus: a busy hour must not hold hundreds of them.
+        listener = h.AlertListener()
+        listener.config = {"consoles": []}
+        waiting = []
+
+        async def shown(console, camera, alert):
+            waiting.append(camera["uid"])
+            await asyncio.sleep(3600)
+
+        async def main():
+            listener.send_notification = shown
+            with mock.patch.object(h, "session_bus_path", return_value="/bus"), \
+                    mock.patch.object(h, "NOTIFICATIONS_AWAITED", 3):
+                for n in range(10):
+                    listener.notify("nvr", {"uid": f"nvr_{n}", "name": "Door", "consoleName": "NVR"},
+                                    {"kind": "person", "start": 0})
+                await asyncio.sleep(0)
+                tasks = list(listener.awaited)
+                await asyncio.sleep(0)
+                self.assertEqual(len(tasks), 3)
+                self.assertEqual(len([t for t in asyncio.all_tasks() if not t.done()]) - 1, 3)
+                for task in tasks:
+                    task.cancel()
+        asyncio.run(main())
+
+    def test_names_are_plain_words_to_a_notification_service(self):
+        self.assertEqual(h.plain_text('<img src="x"> & co'), ' img src="x"  + co')
+
     def test_no_names_in_any_command_line(self):
         # The listener must not start notify-send (or anything) with alert text.
         listener = h.AlertListener()

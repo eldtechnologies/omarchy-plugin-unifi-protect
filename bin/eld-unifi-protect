@@ -3534,6 +3534,7 @@ class ProtectSession:
             with self.lock:
                 if self.login_error:
                     raise (LoginRejected if self.login_rejected else ProtectError)(self.login_error)
+                fresh = False
                 if not self.session or self.session.get("expires", 0) < time.time() + 60:
                     try:
                         self.login()
@@ -3541,13 +3542,16 @@ class ProtectSession:
                         self.login_error = str(error)
                         self.login_rejected = isinstance(error, LoginRejected)
                         raise
+                    fresh = True    # signed in for this very request
                 session = self.session
             headers = {"Cookie": f"TOKEN={session['token']}", "Accept": "*/*"}
             if session.get("csrf"):
                 headers["X-CSRF-Token"] = session["csrf"]
             conn, response = self._send("GET", PRIVATE_API + path, params=params,
                                         headers=headers, timeout=timeout, deadline=deadline)
-            if response.status == 401 and attempt == 0:
+            if response.status == 401 and attempt == 0 and not fresh:
+                # A saved session the console no longer knows: once more,
+                # signed in anew.
                 conn.finish()
                 self.dead_tokens.add(session.get("token"))   # never "theirs" again
                 with self.lock:

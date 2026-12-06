@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import stat
+import sys
 import time
 import unittest
 from unittest import mock
@@ -128,6 +129,67 @@ class Consoles(unittest.TestCase):
     def test_resolve_camera_routes_by_uid_prefix(self):
         client, camera_id = h.resolve_camera(self.config, "nvr_abc123")
         self.assertEqual((client.host, camera_id), ("192.168.1.240", "abc123"))
+
+    def test_only_what_a_camera_id_can_be_names_a_camera(self):
+        # A name given on a command line ends up in a request's path and
+        # in a file's name.
+        for bad in ("nvr_../../../escaped", "nvr_/etc/passwd", "../x", "nvr_a/b", "nvr_a?b", "", "nvr_", "a" * 200):
+            with self.assertRaises(h.ProtectError, msg=bad):
+                h.resolve_camera(self.config, bad)
+
+    def test_a_snapshot_is_named_for_the_camera_found(self):
+        import argparse
+        client = mock.Mock(console={"id": "nvr"}, snapshot=mock.Mock(return_value=b"picture"))
+        args = argparse.Namespace(camera="abc123", high=False, output=None)
+        with mock.patch.object(h, "require_config"), mock.patch.object(h, "resolve_camera",
+                                                                         return_value=(client, "abc123")), \
+                mock.patch.object(h, "runtime_room"), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            h.cmd_snapshot(args)
+        self.assertEqual(out.getvalue().strip(), os.path.join(h.SNAP_DIR, "nvr_abc123.jpg"))
+        os.remove(os.path.join(h.SNAP_DIR, "nvr_abc123.jpg"))
+
+    def test_a_new_console_gets_an_id_that_says_nothing(self):
+        # Ids are in command lines, which every local user can read.
+        config = {"consoles": []}
+        with mock.patch.object(h, "store_key", return_value="file"), mock.patch.object(h, "save_config"):
+            entry, _ = h.save_console(config, {}, "192.168.1.9", "ab" * 32, "key", "Summer House")
+            self.assertRegex(entry["id"], r"^c[0-9a-f]{6}$")
+            self.assertEqual(entry["name"], "Summer House")
+            # One that exists keeps the id it has, whatever it is renamed to.
+            again, _ = h.save_console(config, entry, "192.168.1.9", "ab" * 32, "key", "Lake House")
+            self.assertEqual(again["id"], entry["id"])
+
+    def test_setup_takes_the_address_and_fingerprint_from_stdin(self):
+        import argparse
+        seen = {}
+
+        def verify(config, host, pin, key):
+            seen.update(host=host, pin=pin, key=key)
+            return {}, []
+        lines = io.StringIO("the-key\nBarn\n192.168.1.9\n" + "ab" * 32 + "\n")
+        with mock.patch("sys.stdin", lines), mock.patch.object(h, "verify_console", verify), \
+                mock.patch.object(h, "save_console", return_value=({"name": "Barn"}, "file")), \
+                mock.patch.object(h, "poll_cameras"), mock.patch.object(h, "load_config", return_value=None), \
+                mock.patch.object(h, "demo_on", return_value=False), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            h.cmd_setup_save(argparse.Namespace(host=None, pin=None, name=None))
+        self.assertEqual(seen, {"host": "192.168.1.9", "pin": "ab" * 32, "key": "the-key"})
+        with mock.patch("sys.stdin", io.StringIO("k\nn\n192.168.1.9\nnot-a-fingerprint\n")):
+            with self.assertRaisesRegex(h.ProtectError, "fingerprint"):
+                h.cmd_setup_save(argparse.Namespace(host=None, pin=None, name=None))
+
+    def test_folders_that_hold_state_must_be_ours_alone_to_write(self):
+        folder = os.path.join(os.environ["XDG_STATE_HOME"], "loose")
+        os.makedirs(folder, exist_ok=True)
+        try:
+            with mock.patch.object(h, "CONFIG_DIR", folder), mock.patch.object(h, "STATE_DIR", folder + "-none"):
+                h.check_own_dirs()
+                os.chmod(folder, 0o775)
+                with self.assertRaisesRegex(h.ProtectError, "writable by other users"):
+                    h.check_own_dirs()
+        finally:
+            os.chmod(folder, 0o700)
+            os.rmdir(folder)
 
 
 class Files(unittest.TestCase):
@@ -544,6 +606,15 @@ class Pictures(unittest.TestCase):
             self.assertTrue(h.is_complete_jpeg(self.jpeg(*size)), size)
         for size in ((959, 65500), (65500, 959), (8193, 100), (100, 8193), (8192, 8192), (0, 100), (100, 0)):
             self.assertFalse(h.is_complete_jpeg(self.jpeg(*size)), size)
+        # Nor is a small picture a cheap one: the shell decodes a picture
+        # at its tile's width and keeps its shape, so a sliver is enlarged
+        # to hundreds of megabytes. The shape is bounded as well.
+        for size in ((32, 4000), (4000, 32), (8, 8192), (63, 64), (64, 321), (2000, 399)):
+            self.assertFalse(h.is_complete_jpeg(self.jpeg(*size)), size)
+        for size in ((64, 320), (320, 64), (2560, 720), (1080, 1920), (320, 180)):
+            self.assertTrue(h.is_complete_jpeg(self.jpeg(*size)), size)
+        # One that declares no frame at all is no picture.
+        self.assertFalse(h.is_complete_jpeg(b"\xff\xd8nothing\xff\xd9"))
         # Progressive and other kinds of frame; the size found the way a
         # decoder finds it, past fill bytes, stray bytes and a comment
         # that itself looks like a small frame's header.
@@ -557,6 +628,91 @@ class Pictures(unittest.TestCase):
         self.assertFalse(h.is_complete_jpeg(b"\xff\xd8\xff\xc0\x00\x11\x08\xff\xd9"))
         with open(os.path.join(helpers.ROOT, "docs", "demo", "garden.jpg"), "rb") as handle:
             self.assertTrue(h.is_complete_jpeg(handle.read()))
+
+
+class Tools(unittest.TestCase):
+    """Every program the helper waits for runs within a time and a size."""
+
+    def test_a_tools_output_is_kept_only_so_far(self):
+        code, out, err = h.run_tool([sys.executable, "-c",
+                                     "import sys; print('o' * 100000); print('e' * 100000, file=sys.stderr)"],
+                                    10, keep=1000)
+        self.assertEqual((code, len(out), len(err)), (0, 1000, 1000))
+
+    def test_a_secret_goes_to_stdin(self):
+        code, out, _ = h.run_tool([sys.executable, "-c", "import sys; print(sys.stdin.read().upper())"], 10,
+                                  secret="hush")
+        self.assertEqual((code, out.strip()), (0, b"HUSH"))
+
+    def test_time_is_up_for_what_it_started_too(self):
+        # A tool that leaves something behind holding its pipes: the
+        # deadline covers that as well, and nothing waits for the pipe.
+        leaves_one = ("import subprocess, sys, time; "
+                      "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); time.sleep(%d)")
+        for sleeps, ends in ((30, h.ToolTimeout), (0, None)):
+            started = time.monotonic()
+            if ends:
+                with self.assertRaises(ends):
+                    h.run_tool([sys.executable, "-c", leaves_one % sleeps], 0.5)
+            else:
+                self.assertEqual(h.run_tool([sys.executable, "-c", leaves_one % sleeps], 10)[0], 0)
+            self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_tool_that_is_not_there(self):
+        with self.assertRaises(OSError):
+            h.run_tool(["/nonexistent/tool"], 1)
+
+    def test_what_a_command_prints_has_an_end(self):
+        out = io.StringIO()
+        capped = h.CappedOutput(out, limit=10)
+        capped.write("12345")
+        with mock.patch.object(h.os, "_exit", side_effect=SystemExit) as leave:
+            with self.assertRaises(SystemExit):
+                capped.write("67890123")
+        leave.assert_called_once_with(1)
+        self.assertEqual(out.getvalue(), "12345")
+
+
+class EachConsole(unittest.TestCase):
+    def test_a_slow_console_takes_its_own_time_only(self):
+        cameras = [{"console": "slow", "id": n} for n in range(6)] + [{"console": "quick", "id": 9}]
+
+        def work(camera):
+            if camera["console"] == "slow":
+                time.sleep(0.2)
+            return camera["id"]
+        started = time.monotonic()
+        results = list(h.each_console(cameras, work, workers=1, seconds=0.5))
+        # The quick console's answer came first, and the slow one's
+        # cameras not begun within its time were left for the next round.
+        self.assertEqual(results[0], ({"console": "quick", "id": 9}, 9))
+        slow = [result for camera, result in results if camera["console"] == "slow"]
+        self.assertEqual(slow[:2], [0, 1])
+        self.assertIn(None, slow)
+        self.assertLess(time.monotonic() - started, 2)
+
+
+class Budgets(unittest.TestCase):
+    def test_a_request_has_one_budget_for_all_its_tries(self):
+        client = h.Protect({"id": "nvr", "name": "NVR", "host": "192.0.2.1", "apiKey": "k"}, {})
+        clock, given = [0.0], []
+
+        def send(method, path, body, params, deadline=60):
+            given.append(deadline)
+            clock[0] += deadline        # each try as slow as it is allowed to be
+            return 429, {"Retry-After": "10"}, b""
+        with mock.patch.object(client, "_send", send), mock.patch.object(h.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(h.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+            with self.assertRaisesRegex(h.ProtectError, "rate limiting"):
+                client.request("GET", "/cameras")
+        # A second try is given only what is left, and the whole of it
+        # ends within the budget.
+        self.assertEqual(given, [60.0, 20.0])
+        self.assertLessEqual(clock[0], h.API_BUDGET)
+
+    def test_the_timeout_in_the_config_is_kept_within_reason(self):
+        for value, wanted in ((8, 8.0), (0, 1.0), (10000, 30.0), ("x", 8.0), (float("inf"), 8.0), (None, 8.0)):
+            self.assertEqual(h.request_timeout({"timeoutSec": value}), wanted, value)
 
 
 class WallPid(unittest.TestCase):
