@@ -28,7 +28,12 @@ import helpers
 from helpers import helper as h
 
 JPEG = b"\xff\xd8" + b"thumb" + b"\xff\xd9"
-MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4000
+def box(kind, body):
+    return (8 + len(body)).to_bytes(4, "big") + kind + body
+
+
+# The shape a console's export has: ftyp, the frames, the movie's index.
+MP4 = box(b"ftyp", b"mp42" + b"\x00" * 12) + box(b"mdat", b"\x00" * 4000) + box(b"moov", b"\x00" * 64)
 CAMERA = "cam1"
 
 
@@ -516,7 +521,7 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
 
         class Greedy:
             def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
-                       dir_fd=None):
+                       dir_fd=None, stop=None):
                 taken.append(limit)
                 spend(40)
                 gate.wait(5)
@@ -658,7 +663,7 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
 
         class Huge:
             def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
-                       dir_fd=None):
+                       dir_fd=None, stop=None):
                 raise h.ClipTooLarge("the clip is too large to keep in memory; try a lower quality")
 
         server.session = lambda console_id: (self.console, Huge())
@@ -882,9 +887,38 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
     def test_a_save_does_not_take_a_worker_from_the_stills(self):
         server, out = self.timeline_server()
         ran = {}
-        server.handle = lambda request: ran.setdefault(request["op"], threading.current_thread().name)
-        server.serve([json.dumps({"id": n, "op": op}) for n, op in enumerate(("save", "still", "clip"))], wait=True)
-        self.assertEqual(len(set(name.rsplit("_", 1)[0] for name in ran.values())), 3)
+        server.handle = lambda request: ran.setdefault(request["op"], threading.current_thread())
+        server.serve([json.dumps({"id": n, "op": op, "uid": f"nvr_{CAMERA}"})
+                      for n, op in enumerate(("save", "still", "clip"))], wait=True)
+        self.assertEqual(len(set(ran.values())), 3)
+        self.assertEqual(sorted(server.pools), [("clip", "nvr"), ("other", "nvr"), ("save", "nvr")])
+
+    def test_one_console_slow_to_answer_does_not_hold_up_another(self):
+        # Each console has workers and a queue of its own.
+        second = dict(self.console, id="barn", name="Barn")
+        server, out = self.timeline_server()
+        server.config = {"consoles": [self.console, second]}
+        server.refresh_config = lambda: None
+        go = threading.Event()
+
+        def handle(request):
+            if request["uid"].startswith("nvr_"):
+                go.wait(10)
+            server.reply(request["id"], ok=True)
+        server.handle = handle
+        with mock.patch.dict(h.TIMELINE_WORKERS, {"other": 1}):
+            lines = [json.dumps({"id": n, "op": "still", "uid": f"nvr_{CAMERA}"}) for n in range(3)]
+            lines.append(json.dumps({"id": "barn", "op": "still", "uid": f"barn_{CAMERA}"}))
+            threading.Timer(0.5, go.set).start()
+            thread = threading.Thread(target=server.serve, args=(lines,), kwargs={"wait": True})
+            thread.start()
+            deadline = time.time() + 5
+            while "barn" not in self.replies(out) and time.time() < deadline:
+                time.sleep(0.01)
+            # Answered while the first console's requests were all still held.
+            self.assertEqual(list(self.replies(out)), ["barn"])
+            thread.join()
+        self.assertEqual(len(self.replies(out)), 4)
 
     def test_a_save_may_take_longer_than_a_clip(self):
         server, out = self.timeline_server()
@@ -892,7 +926,7 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
 
         class Slow:
             def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
-                       dir_fd=None):
+                       dir_fd=None, stop=None):
                 asked.update(limit=limit, deadline=deadline)
                 h.write_atomic(path, MP4)
 
@@ -972,7 +1006,7 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
 
         class Slow:
             def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
-                       dir_fd=None):
+                       dir_fd=None, stop=None):
                 with gate:
                     state["running"] += 1
                     state["calls"] += 1
@@ -1060,31 +1094,128 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
             go.wait(10)
             server.reply(request["id"], ok=True)
         server.handle = slow
-        pool = h.ThreadPoolExecutor(max_workers=1)
+        clip = {"op": "clip", "uid": f"nvr_{CAMERA}"}
         try:
-            with mock.patch.dict(h.TIMELINE_WAITING, {"clip": 2}):
-                server.enqueue(pool, "clip", {"id": 1, "op": "clip", "serial": 1})
+            with mock.patch.dict(h.TIMELINE_WAITING, {"clip": 2}), mock.patch.dict(h.TIMELINE_WORKERS, {"clip": 1}):
+                server.admit(dict(clip, id=1, serial=1))
                 self.assertTrue(begun.wait(5))
-                server.enqueue(pool, "clip", {"id": 2, "op": "clip", "serial": 1})
-                server.enqueue(pool, "clip", {"id": 3, "op": "clip", "serial": 1})
+                server.admit(dict(clip, id=2, serial=1))
+                server.admit(dict(clip, id=3, serial=1))
                 self.assertEqual(list(self.replies(out)), [3])
                 self.assertTrue(self.replies(out)[3]["busy"])
+                pool = server.pools[("clip", "nvr")]
                 # The playhead moves on: the one that had not begun is
                 # answered now, not when the slow one before it is done,
                 # and its place is free again.
                 server.note_serial({"serial": 2})
                 server.drop_superseded()
                 self.assertTrue(self.replies(out)[2]["superseded"])
-                self.assertEqual(server.waiting["clip"], 1)
-                server.enqueue(pool, "clip", {"id": 4, "op": "clip", "serial": 2})
+                # Free because it is gone from the queue itself: what is
+                # counted is what is held.
+                self.assertEqual(len(pool.items), 0)
+                self.assertEqual(server.held("clip"), 1)
+                server.admit(dict(clip, id=4, serial=2))
                 self.assertEqual(sorted(self.replies(out)), [2, 3])
+                # Moving about again and again behind a slow export: the
+                # queue never holds more than its limit, however often.
+                for serial in range(3, 60):
+                    server.note_serial({"serial": serial})
+                    server.drop_superseded()
+                    for n in range(3):
+                        server.admit(dict(clip, id=f"{serial}.{n}", serial=serial))
+                    self.assertLessEqual(len(pool.items) + pool.running, 2)
+                    self.assertEqual(len(pool.items), 1)
         finally:
             go.set()
-            pool.shutdown(wait=True)
+            server.pools[("clip", "nvr")].close(wait=True)
         replies = self.replies(out)
-        self.assertEqual(sorted(replies), [1, 2, 3, 4])
-        self.assertTrue(replies[1]["ok"] and replies[4]["ok"])
-        self.assertEqual(server.waiting["clip"], 0)
+        self.assertTrue(replies[1]["ok"])
+        self.assertEqual(server.held("clip"), 0)
+
+    def test_a_clip_being_exported_is_stopped_when_the_playhead_moves_on(self):
+        server, out = self.timeline_server()
+        begun, stops = threading.Event(), []
+
+        class Slow:
+            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
+                       dir_fd=None, stop=None):
+                stops.append(stop)
+                begun.set()
+                for _ in range(500):
+                    if stop.wanted:
+                        raise h.Stopped()
+                    time.sleep(0.01)
+                h.write_atomic(path, MP4)
+
+        server.session = lambda console_id: (self.console, Slow())
+        start = (time.time() - 7200) // 60 * 60
+        clip = {"op": "clip", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 60, "quality": "low"}
+        thread = threading.Thread(target=server.handle, args=(dict(clip, id=1, serial=1),))
+        thread.start()
+        self.assertTrue(begun.wait(5))
+        # A newer request for the very same clip: the export goes on.
+        server.note_serial({"serial": 2})
+        server.drop_superseded(server.clip_asked_for(dict(clip, serial=2)))
+        self.assertFalse(stops[0].wanted)
+        # The playhead leaves for another clip: stopped, and said so.
+        server.note_serial({"serial": 3})
+        server.drop_superseded(server.clip_asked_for(dict(clip, start=start + 600, end=start + 660)))
+        thread.join(5)
+        self.assertTrue(self.replies(out)[1]["superseded"])
+        self.assertEqual(server.running_clips, {})
+
+    def test_a_save_can_be_cancelled(self):
+        server, out = self.timeline_server()
+        begun = threading.Event()
+
+        class Slow:
+            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
+                       dir_fd=None, stop=None):
+                begun.set()
+                for _ in range(500):
+                    if stop.wanted:
+                        raise h.Stopped()
+                    time.sleep(0.01)
+
+        server.session = lambda console_id: (self.console, Slow())
+        folder = tempfile.mkdtemp()
+        start = time.time() - 3600
+        save = {"op": "save", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 60, "quality": "low"}
+        with mock.patch.object(h, "saved_clips_dir", lambda: (folder, os.open(folder, os.O_RDONLY))):
+            thread = threading.Thread(target=server.serve, args=([json.dumps(dict(save, id="a")),
+                                                                  json.dumps(dict(save, id="b"))],),
+                                      kwargs={"wait": True})
+            thread.start()
+            self.assertTrue(begun.wait(5))
+            # One waiting (a console exports one save at a time), one under way.
+            server.admit({"id": "c1", "op": "cancel", "save": "b"})
+            server.admit({"id": "c2", "op": "cancel", "save": "a"})
+            thread.join(5)
+        replies = self.replies(out)
+        self.assertTrue(replies["a"]["cancelled"] and replies["b"]["cancelled"])
+        self.assertTrue(replies["c1"]["ok"] and replies["c2"]["ok"])
+        self.assertEqual(os.listdir(folder), [])
+        self.assertEqual((server.saving, server.saving_names), ({}, set()))
+        shutil.rmtree(folder, ignore_errors=True)
+
+    def test_an_overlong_request_line_is_never_held_whole(self):
+        stream = io.BytesIO(b'{"id": 1}\n' + b"x" * 5000 + b"\n" + b'{"id": 2}\n' + b"y" * 300)
+        self.assertEqual(list(h.bounded_lines(stream, 100)), ['{"id": 1}\n', '{"id": 2}\n'])
+
+    def test_stills_have_a_budget_together(self):
+        server, out = self.timeline_server()
+        server.session = lambda console_id: (self.console, mock.Mock(spec=["still"], still=lambda *a: JPEG))
+        request = {"op": "still", "uid": f"nvr_{CAMERA}", "at": time.time() - 3600, "quality": "low"}
+        with mock.patch.object(h, "TIMELINE_STILLS_KEPT", 3):
+            for n, slot in enumerate("abcdef"):
+                server.handle(dict(request, id=n, slot=slot))
+        # The pairs longest unasked-for went, with their files.
+        self.assertEqual([slot for _, slot in server.stills], ["d", "e", "f"])
+        self.assertEqual(len(os.listdir(os.path.join(server.folder, "stills"))), 3)
+        with mock.patch.object(h, "TIMELINE_STILLS_BYTES", len(JPEG) + 1):
+            server.handle(dict(request, id=9, slot="g"))
+        self.assertEqual([slot for _, slot in server.stills], ["g"])
+        self.assertEqual(server.stills_bytes, len(JPEG))
 
     def test_old_timeline_clips_are_pruned(self):
         folder = os.path.join(h.TIMELINE_DIR, "1", "clips")
