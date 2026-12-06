@@ -120,20 +120,20 @@ class LoginRejected(ProtectError):
 # whole session shares, the lock screen too, and by default a tenth of the
 # machine's. Whatever each cache allows itself, nothing of that kind is
 # written unless this much of the directory's filesystem stays free after
-# it: a quarter of it, within these bounds. It is asked of the filesystem at
+# it: an eighth of it, within these bounds. It is asked of the filesystem at
 # each write, so it holds across helper processes, for every cache together,
 # and for files still arriving.
 RUNTIME_RESERVE_MIN = 64 * 1024 * 1024
-RUNTIME_RESERVE_MAX = 1024 * 1024 * 1024
+RUNTIME_RESERVE_MAX = 512 * 1024 * 1024
 
 
 def runtime_room(size):
     """Raise unless size more bytes of pictures or video may go in the runtime directory."""
     info = os.statvfs(RUNTIME_DIR if os.path.isdir(RUNTIME_DIR) else RUNTIME_BASE)
-    reserve = min(RUNTIME_RESERVE_MAX, max(RUNTIME_RESERVE_MIN, info.f_blocks * info.f_frsize // 4))
+    reserve = min(RUNTIME_RESERVE_MAX, max(RUNTIME_RESERVE_MIN, info.f_blocks * info.f_frsize // 8))
     if info.f_bavail * info.f_frsize - size < reserve:
-        raise ProtectError("the session's runtime folder is nearly full: no more pictures or video "
-                           "are kept there until there is room")
+        raise ProtectError("the session's runtime folder is nearly full: no more pictures or video are kept "
+                           f"there until there is room (see what fills it: du -sh {RUNTIME_BASE}/*)")
 
 
 def write_atomic(path, data, mode=0o600, cache=False):
@@ -3921,6 +3921,7 @@ TIMELINE_WORKERS = {"clip": 4, "save": 1, "other": 4}
 TIMELINE_WAITING = {"clip": 48, "save": 2, "other": 64}
 TIMELINE_CONSOLES = 32          # consoles one window is served for
 TIMELINE_LINE = 64 * 1024       # bytes in one request
+TIMELINE_REPLY = 2 * 1024 * 1024    # and in one answer
 TIMELINE_INDEX_EVENTS = 16000   # in one answer, shared among its cameras
 # Stills, all of them together: for the cameras shown, two each.
 TIMELINE_STILLS_BYTES = 96 * 1024 * 1024
@@ -4501,9 +4502,13 @@ class TimelineServer:
             os.makedirs(path, mode=0o700, exist_ok=True)
 
     def reply(self, request_id, **fields):
+        line = json.dumps(dict(fields, id=request_id))
+        if len(line) > TIMELINE_REPLY:
+            # The window holds a line whole before it can look at it.
+            line = json.dumps({"id": request_id, "ok": False, "error": "the answer was too long"})
         try:
             with self.out_lock:
-                self.out.write(json.dumps(dict(fields, id=request_id)) + "\n")
+                self.out.write(line + "\n")
                 self.out.flush()
         except (OSError, ValueError):
             pass    # the window is gone
@@ -6506,6 +6511,33 @@ def private_dir_problem(path):
     return None
 
 
+OUTPUT_MAX = 4 * 1024 * 1024    # all a command prints; the panel holds it whole
+
+
+class CappedOutput:
+    """Standard output, or the error stream, with an end to it.
+
+    The panel collects what a command prints before it looks at it, in the
+    process that draws the bar and the lock screen. Whatever a command
+    prints is bounded where it is made; this bounds the sum, in one place,
+    whatever the command: past OUTPUT_MAX nothing more is written and the
+    command ends.
+    """
+
+    def __init__(self, stream, limit=OUTPUT_MAX):
+        self.stream, self.left = stream, limit
+
+    def write(self, text):
+        self.left -= len(text)
+        if self.left < 0:
+            self.stream.flush()
+            os._exit(1)
+        return self.stream.write(text)
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
 def check_own_dirs():
     """The config and state folders, where they exist, must be ours alone to write.
 
@@ -6702,6 +6734,8 @@ def main():
     sub.add_parser("doctor", help="check the setup").set_defaults(func=cmd_doctor)
 
     args = parser.parse_args()
+    if args.func is not cmd_timeline_serve:     # its answers are bounded one by one
+        sys.stdout, sys.stderr = CappedOutput(sys.stdout), CappedOutput(sys.stderr)
     try:
         check_runtime_dir()
         check_own_dirs()
