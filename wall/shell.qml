@@ -537,7 +537,7 @@ ShellRoot {
       return 0
     }
     request.id = nextRequest++
-    pendingReplies[request.id] = { callback: callback,
+    pendingReplies[request.id] = { callback: callback, op: request.op,
                                    until: Date.now() + (answerWithin[request.op] || 300) * 1000 }
     pendingCount++
     backend.write(JSON.stringify(request) + "\n")
@@ -576,9 +576,11 @@ ShellRoot {
       for (var id in shell.pendingReplies)
         if (shell.pendingReplies[id].until < now) late.push(id)
       for (var i = 0; i < late.length; i++) {
-        // Given up on here: not held there either.
-        shell.ask({ op: "cancel", request: Number(late[i]) }, function(reply) { })
+        var op = shell.pendingReplies[late[i]].op
         try { shell.answer(late[i], { ok: false, error: "no answer from the recordings helper" }) } catch (error) { }
+        // Given up on here: not held there either (its place is free by
+        // now; a cancel itself is simply let go).
+        if (op !== "cancel") shell.ask({ op: "cancel", request: Number(late[i]) }, function(reply) { })
       }
     }
   }
@@ -715,7 +717,7 @@ ShellRoot {
     readonly property int limit: 4 * 1024 * 1024
     property bool read: false
     running: (Quickshell.env("ELD_UNIFI_PROTECT_WALL") || "") !== ""
-    command: ["sh", "-c", 'test -f "$1" && test "$(stat -c %s -- "$1")" -le "$2" && exec head -c "$2" -- "$1"',
+    command: ["sh", "-c", 'test -f "$1" && test "$(stat -L -c %s -- "$1")" -le "$2" && exec head -c "$2" -- "$1"',
               "sh", Quickshell.env("ELD_UNIFI_PROTECT_WALL") || "", String(limit)]
     stdout: StdioCollector { id: wallConfigText }
     onExited: function(exitCode) {
@@ -821,7 +823,7 @@ ShellRoot {
     readonly property bool held: shell.locked
     onHeldChanged: {
       if (held) { retry.stop(); player.stop(); player.source = "" }
-      else start()
+      else reconnect()      // the relay may have gone meanwhile: by the helper
     }
 
     // A frame to look at while the stream connects.
@@ -876,22 +878,37 @@ ShellRoot {
     Timer {
       id: retry
       interval: 3000
-      onTriggered: {
-        player.stop()
-        // The helper is asked before any reconnecting: the relay may have
-        // stopped (or restarted with a new port and token), and the port
-        // it had is then anybody's to listen on. An address is only tried
-        // again once the helper has said the relay behind it is running.
-        if (shell.cli !== "" && stream.uid !== "") {
-          if (refresh.running) return
-          refresh.forKey = stream.key
-          refresh.stale = stream.playUrl
-          refresh.command = [shell.cli, "stream", stream.uid, "--quality", stream.quality]
-          refresh.running = true
-        } else {
-          stream.start()
-        }
+      onTriggered: stream.reconnect()
+    }
+
+    // To an address given earlier: only by way of the helper. The relay
+    // may have stopped (it does when nothing has played for a minute, as
+    // behind a locked screen) or restarted with a new port and token, and
+    // the port it had is then anybody's to listen on. An address is tried
+    // again only once the helper has said the relay behind it is running.
+    // Every way out of here leaves a stream starting or a timer set.
+    function reconnect() {
+      player.stop()
+      if (shell.locked) return        // started again when unlocked
+      if (shell.cli === "" || stream.uid === "") { stream.start(); return }
+      if (refresh.running) {          // another camera's answer is awaited: in a moment
+        retry.interval = 3000
+        retry.restart()
+        return
       }
+      refresh.forKey = stream.key
+      refresh.stale = stream.playUrl
+      refresh.command = [shell.cli, "stream", stream.uid, "--quality", stream.quality]
+      refresh.running = true
+      refreshWait.restart()
+    }
+
+    // The helper answers in seconds; one that has not in half a minute is
+    // ended, and the tile tries again later.
+    Timer {
+      id: refreshWait
+      interval: 30000
+      onTriggered: if (refresh.running) refresh.signal(9)
     }
 
     Process {
@@ -900,8 +917,13 @@ ShellRoot {
       property string stale: ""
       stdout: StdioCollector { id: refreshOut }
       onExited: function(exitCode) {
-        // The view moved on to another camera meanwhile: not ours to use.
-        if (forKey !== stream.key) return
+        refreshWait.stop()
+        // The view moved on to another camera meanwhile: not ours to use;
+        // asked anew for the one shown now.
+        if (forKey !== stream.key) {
+          if (!stream.live) { stream.counted = false; stream.failed("") }
+          return
+        }
         var fresh = refreshOut.text.trim()
         if (exitCode !== 0) {
           // No word from the helper: nothing is reconnected to; later.

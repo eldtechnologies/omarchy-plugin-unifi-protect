@@ -60,9 +60,9 @@ the source before installing. In short, this plugin:
   the panel (snapshots, thumbnails, alert pictures; JPEG), and the alert
   picture in a notification, which Omarchy's own notification code shows.
   A fault in Qt's or FFmpeg's decoders there would take the bar and the
-  lock screen with it. Only sequential JPEGs of a bounded size and shape
-  are let through, which decode to a small size with little memory beyond
-  the result; the panel decodes them within a fixed number of pixels and
+  lock screen with it. Only sequential JPEGs of a bounded size and shape,
+  with all components in one scan, are let through: those decode to a
+  small size with little memory beyond the result; the panel decodes them within a fixed number of pixels and
   never enlarges them, and the camera grid holds pictures only for tiles
   in view. The camera wall and the timeline run in a process of their
   own, and the pop-out players are mpv;

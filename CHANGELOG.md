@@ -36,8 +36,8 @@ came out of the two.
   width in the shell, keeping its shape: hundreds of megabytes from a few
   hundred bytes. Pictures narrower than 1:5, or under 64 pixels a side,
   are refused, and so is every kind of JPEG but the sequential ones
-  cameras send (a progressive one makes the decoder hold the whole
-  picture whatever size it is shown at). The panel, wall and timeline
+  cameras send, with all components in one scan (other kinds make the
+  decoder hold the whole picture whatever size it is shown at). The panel, wall and timeline
   decode every picture within a fixed box and never enlarge it, and the
   camera grid's tiles hold no picture while scrolled out of view.
 - **A clip must have the shape of a movie, and is played only as one.**
@@ -54,8 +54,10 @@ came out of the two.
   made or looked up on the way to a folder before the folder above has
   been checked; a link there is followed only if it is yours or root's,
   and the path told is the real one. (`-o` into `/tmp` or another shared
-  folder is now refused.) A saved clip never replaces a file that is
-  there, also when another window saved the same moment meanwhile.
+  folder is now refused.) A saved clip does not replace a file that is
+  there, also when another window saved the same moment meanwhile (the
+  file is given its name only if nothing has it; on a drive without hard
+  links, such as FAT, the name is looked for first and then taken).
 - **A camera named on a command line** must be a configured console's id
   and what a camera id can be before it reaches a request or a file name
   (`snapshot "nvr_../x"` wrote outside the snapshots folder).
@@ -88,7 +90,8 @@ came out of the two.
 - **A player is not left knocking on a relay that is gone,** whose port
   another user could then listen on: the pop-out player is ended within
   a few seconds of its relay stopping, and the wall and timeline ask the
-  helper before they reconnect to anything.
+  helper before they reconnect to an address they were given earlier,
+  after a failure and after the session was locked.
 - **New consoles get an id that says nothing** (ids are in command
   lines), and the panel's setup sends the console's address and
   certificate fingerprint on stdin. The buttons of at most eight

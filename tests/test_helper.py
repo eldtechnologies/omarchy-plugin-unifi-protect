@@ -599,11 +599,12 @@ class ConsoleInput(unittest.TestCase):
 
 class Pictures(unittest.TestCase):
     @staticmethod
-    def jpeg(width, height, sof=0xC0, before=b""):
+    def jpeg(width, height, sof=0xC0, before=b"", scan_of=3):
         frame = bytes([0xFF, sof]) + (17).to_bytes(2, "big") + b"\x08" + height.to_bytes(2, "big") \
             + width.to_bytes(2, "big") + b"\x03" + bytes(9)
         app0 = b"\xff\xe0" + (16).to_bytes(2, "big") + b"JFIF\0" + bytes(9)
-        return b"\xff\xd8" + app0 + before + frame + b"\xff\xda\x00\x08" + bytes(6) + b"scan" + b"\xff\xd9"
+        return (b"\xff\xd8" + app0 + before + frame + b"\xff\xda\x00\x08" + bytes([scan_of]) + bytes(5)
+                + b"scan" + b"\xff\xd9")
 
     def test_a_picture_larger_than_any_camera_makes_is_refused(self):
         # A small file can declare a picture that costs a quarter of a
@@ -633,6 +634,10 @@ class Pictures(unittest.TestCase):
             self.assertFalse(h.is_complete_jpeg(self.jpeg(1920, 1080, sof=kind)), kind)
         cmyk = self.jpeg(1920, 1080).replace(b"\x07\x80\x03", b"\x07\x80\x04", 1)
         self.assertFalse(h.is_complete_jpeg(cmyk))
+        # A component to a scan: sequential, and held whole all the same.
+        self.assertFalse(h.is_complete_jpeg(self.jpeg(1920, 1080, scan_of=1)))
+        # A frame with no scan after it is no picture.
+        self.assertFalse(h.is_complete_jpeg(self.jpeg(1920, 1080).split(b"\xff\xda")[0] + b"\xff\xd9"))
         decoy = b"\xff\xfe" + (21).to_bytes(2, "big") + b"\xff\xc0\x00\x11\x08\x00\x10\x00\x10" + bytes(10)
         for before in (b"\xff\xff\xff", b"stray", decoy, b"\xff\x00"):
             self.assertFalse(h.is_complete_jpeg(self.jpeg(959, 65500, before=before)), before)

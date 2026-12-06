@@ -1360,8 +1360,8 @@ class Relay:
 
 def cmd_relay(args):
     """Run the stream relay. Started on demand; exits after a minute idle."""
-    # main() restores the default SIGPIPE so the CLI behaves in pipelines;
-    # here it would kill the relay the moment any player hangs up. Ignored,
+    # At its default SIGPIPE would kill the relay the moment any player
+    # hangs up. Ignored (as Python leaves it, said here all the same),
     # a write to a closed socket raises, and only that session ends.
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
@@ -1423,11 +1423,14 @@ def jpeg_size_ok(data):
     service, which shows an alert's picture, is not ours to change.)
 
     And the kind is bounded: baseline or extended sequential only, one
-    or three components, which is what cameras send. Decoding such a
-    picture to a small size takes little memory beyond the result; the
-    other kinds take memory for the whole picture whatever the size.
+    or three components, all of them in the first scan, which is what
+    cameras send. Decoding such a picture to a small size takes little
+    memory beyond the result; the other kinds (progressive, arithmetic,
+    a component to a scan) take memory for the whole picture whatever
+    the size it is shown at.
     """
     at, end = 2, len(data)
+    components = None       # of the frame, once its header has been read and found fit
     while at < end:
         at = data.find(b"\xff", at)
         if at < 0:
@@ -1440,13 +1443,18 @@ def jpeg_size_ok(data):
         at += 1
         if marker == 0x00 or marker == 0x01 or 0xD0 <= marker <= 0xD8:
             continue                            # stuffing, or a marker without a length
-        if marker in (0xD9, 0xDA):
-            break                               # the end, or the first scan
+        if marker == 0xD9:
+            break                               # the end
         if at + 2 > end:
             return False
         length = int.from_bytes(data[at:at + 2], "big")
         if length < 2:
             return False
+        if marker == 0xDA:
+            # The first scan, and it must carry every component: a
+            # picture sent a component at a time is held whole by the
+            # decoder too, sequential or not.
+            return components is not None and at + 3 <= end and data[at + 2] == components
         if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
             if length < 8 or at + 8 > end:
                 return False
@@ -1460,11 +1468,14 @@ def jpeg_size_ok(data):
             height = int.from_bytes(data[at + 3:at + 5], "big")
             width = int.from_bytes(data[at + 5:at + 7], "big")
             # A height of 0 leaves it to a later marker: not from a camera.
-            return (JPEG_MIN_SIDE <= width <= JPEG_MAX_SIDE and JPEG_MIN_SIDE <= height <= JPEG_MAX_SIDE
+            if components is not None or not (
+                    JPEG_MIN_SIDE <= width <= JPEG_MAX_SIDE and JPEG_MIN_SIDE <= height <= JPEG_MAX_SIDE
                     and width * height <= JPEG_MAX_PIXELS
-                    and max(width, height) <= JPEG_MAX_ASPECT * min(width, height))
+                    and max(width, height) <= JPEG_MAX_ASPECT * min(width, height)):
+                return False
+            components = data[at + 7]
         at += length
-    # No frame at all: nothing a decoder would make a picture of.
+    # No frame, or no scan: nothing a decoder would make a picture of.
     return False
 
 
@@ -2102,6 +2113,7 @@ class AlertListener:
         self.notify_enabled = True
         self.last_notified = {}      # camera uid -> time of its last notification
         self.listening = 0           # notifications whose button is being listened for
+        self.notifying = set()       # their tasks, until done
         self.last_captured = {}      # camera uid -> time of its last alert snapshot
         self.recent = {}             # camera uid -> times of its latest new alerts
         self.dirty = False           # alerts changed since the last save
@@ -2310,9 +2322,11 @@ class AlertListener:
         self.last_notified[camera["uid"]] = now
         console = next((c for c in self.config["consoles"] if c["id"] == console_id), None)
         try:
-            asyncio.get_running_loop().create_task(self.send_notification(console, camera, alert))
+            task = asyncio.get_running_loop().create_task(self.send_notification(console, camera, alert))
         except RuntimeError:
-            pass  # no event loop (called outside the listener)
+            return  # no event loop (called outside the listener)
+        self.notifying.add(task)    # held until done: a task nothing refers to may be dropped
+        task.add_done_callback(self.notifying.discard)
 
     async def send_notification(self, console, camera, alert):
         # The snapshot taken for the alert log is the notification's picture.
@@ -3332,6 +3346,12 @@ def is_mp4(file, size):
     return bool(kinds) and kinds[0] == b"ftyp" and b"moov" in kinds and not ends_as_zip(file, size)
 
 
+def need_ffprobe():
+    """Before a save is begun: it would be refused at its end without ffprobe."""
+    if not shutil.which("ffprobe"):
+        raise ProtectError("a clip is checked with ffprobe before it is saved; install ffmpeg")
+
+
 def opens_as_movie(file):
     """Whether FFmpeg, told it is an MP4, finds a video stream in the open file.
 
@@ -3449,12 +3469,21 @@ class ProtectSession:
         self.dead_tokens = set()     # sessions the console turned down
         rejected = None if fresh else load_rejected().get(console["id"])
         self.login_failed_at, self.login_wait = None, 0   # for a long-lived process (the timeline)
-        until = rejected.get("until") if isinstance(rejected, dict) else None
-        if isinstance(until, (int, float)) and not isinstance(until, bool):
+        if isinstance(rejected, dict) and "until" in rejected:
             # A failure that could not be written beside the sessions (the
             # runtime directory was full): kept here, for its while only.
-            if rejected.get("user") == console.get("loginUser") and 0 < until - time.time() <= LOGIN_RETRY_AFTER:
-                self.login_error = str(rejected.get("error") or "sign-in failed")
+            # Once that is over, or for another user, it is as if it were
+            # not there: what follows is looked at as ever.
+            until = rejected.get("until")
+            held = (isinstance(until, (int, float)) and not isinstance(until, bool)
+                    and rejected.get("user") == console.get("loginUser")
+                    and 0 < until - time.time() <= LOGIN_RETRY_AFTER)
+            held_error = str(rejected.get("error") or "sign-in failed") if held else None
+            rejected = None
+        else:
+            held_error = None
+        if held_error:
+            self.login_error = held_error
         elif isinstance(rejected, dict) and rejected.get("user") == console.get("loginUser"):
             # A rejected password stays rejected, across reboots, until
             # `login` replaces it.
@@ -3588,6 +3617,11 @@ class ProtectSession:
                           and saved.get("expires", 0) > time.time() + 60)
                 if kept and not theirs:
                     restore_session(self.console["id"], self.session)
+                    # Signed in: no failure of an earlier try stays on record.
+                    try:
+                        set_rejected(self.console["id"], None)
+                    except OSError:
+                        pass
             if not kept:
                 self.logout()
                 self.session = None
@@ -4526,9 +4560,10 @@ class Workers:
                     self.running -= 1
 
     def close(self, wait=False):
-        """No more items; what waits is dropped, or (wait) worked off first."""
+        """No more items; what waits is dropped and returned, or (wait) worked off first."""
         with self.changed:
             self.closed = True
+            dropped = [] if wait else list(self.items)
             if not wait:
                 self.items.clear()
             self.changed.notify_all()
@@ -4536,6 +4571,7 @@ class Workers:
         if wait:
             for thread in threads:
                 thread.join()
+        return dropped
 
 
 def bounded_lines(stream, limit):
@@ -4678,7 +4714,11 @@ class TimelineServer:
             known = {console["id"] for console in self.config["consoles"]}
             gone = [self.pools.pop(key) for key in list(self.pools) if key[1] not in known]
         for pool in gone:
-            pool.close()
+            # What waited there is answered: the window is not left waiting.
+            for request in pool.close():
+                with self.lock:
+                    self.saving.pop(request.get("id"), None)
+                self.reply(request.get("id"), ok=False, error="that console is no longer set up")
 
     def make(self, folder):
         """A private folder inside this server's own (private too)."""
@@ -4716,7 +4756,11 @@ class TimelineServer:
             elif op == "clip":
                 result = self.clip(request)
             elif op == "save":
-                result = self.save(request)
+                try:
+                    result = self.save(request)
+                finally:
+                    with self.lock:     # made when it was taken on (admit)
+                        self.saving.pop(request_id, None)
             else:
                 raise ProtectError("unknown request")
             self.reply(request_id, ok=True, **result)
@@ -4820,6 +4864,7 @@ class TimelineServer:
             # cancel finds it at any moment from then.
             stop = self.saving.setdefault(request.get("id"), Stop())
         try:
+            need_ffprobe()
             folder, folder_fd = saved_clips_dir()
             try:
                 with lock:
@@ -5025,11 +5070,12 @@ class TimelineServer:
 
         One being exported is stopped, its connection cut, when the
         request just read shows its camera has gone elsewhere: a clip for
-        the same camera, another stretch, after a later move. The window
-        asks for a camera's clip again only when it needs another one, so
-        nothing else says a running export is unwanted: after a move
-        within the same minute the window goes on waiting for it. Nor is
-        one stopped that another request waits on or is queued for.
+        the same camera, another stretch, after a later move. Nothing else
+        says a running export is unwanted: a move within the same minute
+        sends no new request, and the window goes on waiting. (Should a
+        later request for that camera's next minute then stop it, the
+        window is told superseded and asks again.) Nor is one stopped
+        that another request waits on or is queued for.
         """
         with self.lock:
             serial = self.serial
@@ -6147,6 +6193,8 @@ def cmd_clip(args):
             raise ProtectError("give --start (and --end) for the event")
     if not math.isfinite(args.start) or (args.end is not None and not math.isfinite(args.end)):
         raise ProtectError("event times must be numbers")
+    if args.output:
+        need_ffprobe()
     clip = fetch_clip(config, uid, args.start, args.end, args.quality)
     if args.output:
         # By the rules a saved clip is written by: a folder nobody else can
@@ -6354,13 +6402,21 @@ def play_live(player, command, title, url):
     os.write(write_fd, playlist)
     os.close(write_fd)
 
+    # Should this process be killed outright, the player ends too
+    # (PR_SET_PDEATHSIG). The library is loaded here, before the fork: the
+    # child only makes the one call.
+    try:
+        import ctypes
+        prctl = ctypes.CDLL(None).prctl
+    except Exception:
+        prctl = None
+    supervisor = os.getpid()
+
     def with_me():
-        # Should this process be killed outright, the player ends too.
-        try:
-            import ctypes
-            ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)     # PR_SET_PDEATHSIG
-        except Exception:
-            pass
+        if prctl is not None:
+            prctl(1, int(signal.SIGTERM))
+            if os.getppid() != supervisor:      # gone already, before the call
+                os._exit(1)
     try:
         child = subprocess.Popen(command, stdin=read_fd, preexec_fn=with_me)
     finally:
@@ -6419,6 +6475,7 @@ def cmd_doctor(args):
     config = load_config()
     report(config is not None, "config", CONFIG_PATH if config else "run `eld-unifi-protect setup`")
     report(shutil.which("mpv") is not None, "mpv installed (pop-out player)")
+    report(shutil.which("ffprobe") is not None, "ffprobe installed (checks a clip before it is saved)")
     try:
         runtime_room(0)
         report(True, "room in the runtime folder (pictures and clips are kept there)")
@@ -7005,6 +7062,8 @@ def main():
         # (escape sequences can retitle it or write to the clipboard).
         print(f"eld-unifi-protect: {clean_text(str(error), 'error', 1000)}", file=sys.stderr)
         sys.exit(1)
+    except BrokenPipeError:
+        raise       # the reader has gone: for run() below
     except OSError as error:
         if error.errno != errno.ENOSPC:
             raise
@@ -7016,17 +7075,29 @@ def main():
               "something has filled it (see what with: du -sh " + clean_text(where, '.', 200) + "/*)",
               file=sys.stderr)
         sys.exit(1)
-    except BrokenPipeError:
-        # `eld-unifi-protect cameras | head`: the reader has what it wanted.
-        # Nothing more is written, at exit either.
-        try:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.__stdout__.fileno())
-        except OSError:
-            pass
-        os._exit(141)
     except KeyboardInterrupt:
         sys.exit(130)
 
 
+def run():
+    """main(), for a command line: quiet when whoever reads the output has gone.
+
+    `eld-unifi-protect cameras | head` ends the reader early. What was
+    being written then has nowhere to go: no traceback for that, and
+    nothing more is written, at exit either.
+    """
+    try:
+        try:
+            main()
+        finally:
+            sys.stdout.flush()      # here, where a reader that has gone can be answered for
+    except BrokenPipeError:
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        except OSError:
+            pass
+        os._exit(141)
+
+
 if __name__ == "__main__":
-    main()
+    run()

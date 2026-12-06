@@ -54,9 +54,10 @@ Panel {
   // 4 MiB for all a command prints, each answer far below).
   //
   // The size is asked first, in bytes, and nothing is read of a file past
-  // the limit; `head` then caps what is handed over should the file have
-  // grown meanwhile. A reader that has not ended in five seconds (a pipe
-  // at the path, a filesystem that hangs) is ended, and counts as failed.
+  // the limit (nor of anything but a plain file); `head` then caps what is
+  // handed over should the file have grown meanwhile. A reader that has
+  // not ended in five seconds (a filesystem that hangs) is killed, and
+  // counts as failed.
   component BoundedFile: Item {
     id: file
     property string path: ""
@@ -74,20 +75,21 @@ Panel {
       watchdog.restart()
     }
 
+    // Says how the read went, once. A change that came meanwhile is read
+    // when the reader has gone (onExited), not before.
     function finish(text) {
       if (reader.done) return
       reader.done = true
       watchdog.stop()
       if (text === null) file.failed()
       else file.loaded(text)
-      if (file.again) { file.again = false; file.reload() }
     }
 
     Timer {
       id: watchdog
       interval: 5000
       onTriggered: {
-        reader.running = false
+        reader.signal(9)
         file.finish(null)
       }
     }
@@ -105,10 +107,13 @@ Panel {
     Process {
       id: reader
       property bool done: true
-      command: ["sh", "-c", 'test -f "$1" && test "$(stat -c %s -- "$1")" -le "$2" && exec head -c "$2" -- "$1"',
+      command: ["sh", "-c", 'test -f "$1" && test "$(stat -L -c %s -- "$1")" -le "$2" && exec head -c "$2" -- "$1"',
                 "sh", file.path, String(file.limit)]
       stdout: StdioCollector { id: collected }
-      onExited: function(exitCode) { file.finish(exitCode === 0 ? collected.text : null) }
+      onExited: function(exitCode) {
+        file.finish(exitCode === 0 ? collected.text : null)
+        if (file.again) { file.again = false; file.reload() }
+      }
     }
   }
 
@@ -1260,7 +1265,8 @@ Panel {
   // and fits the picture inside the box, so what is decoded is at most
   // box x box pixels. Filling or fitting the tile is then done by sizing
   // the item. (The helper also refuses pictures of such shapes, and all
-  // but sequential JPEGs, which alone decode to a small size cheaply.)
+  // but sequential JPEGs with every component in one scan, which alone
+  // decode to a small size without holding the whole picture.)
   component Picture: Item {
     id: picture
     property alias source: decoded.source

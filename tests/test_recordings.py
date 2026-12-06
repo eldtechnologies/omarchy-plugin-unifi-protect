@@ -29,7 +29,7 @@ from helpers import helper as h
 
 # A JPEG that says its size (640 x 360), as a camera's does.
 JPEG = (b"\xff\xd8\xff\xc0\x00\x11\x08" + (360).to_bytes(2, "big") + (640).to_bytes(2, "big")
-        + b"\x03" + bytes(9) + b"thumb\xff\xd9")
+        + b"\x03" + bytes(9) + b"\xff\xda\x00\x08\x03" + bytes(5) + b"thumb\xff\xd9")
 def box(kind, body):
     return (8 + len(body)).to_bytes(4, "big") + kind + body
 
@@ -453,6 +453,54 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             conn.connect()
         conn.finish()
+
+    def test_a_failure_kept_on_disk_for_a_while_is_only_that(self):
+        # Once its while is over it is as if it were not there: the saved
+        # session is used, and a hold beside the sessions still counts.
+        h.recordings_for(self.config, f"nvr_{CAMERA}")
+        self.assertEqual(FakeConsole.logins, 1)
+        with h.sessions_lock():
+            h.set_rejected("nvr", {"user": "viewer", "error": "x", "until": time.time() - 5})
+        h.recordings_for(self.config, f"nvr_{CAMERA}")
+        self.assertEqual(FakeConsole.logins, 1)             # the saved session, not a new sign-in
+        sessions = h.load_sessions()
+        sessions["nvr"] = {"failed": time.time(), "error": "limited", "wait": 600}
+        h.write_json(h.SESSIONS_PATH, sessions)
+        with self.assertRaisesRegex(h.ProtectError, "limited"):
+            h.ProtectSession(self.console, self.config).thumbnail("ev1")
+        self.assertEqual(FakeConsole.logins, 1)
+        # In force, it holds; a sign-in that works clears it.
+        os.remove(h.SESSIONS_PATH)
+        with h.sessions_lock():
+            h.set_rejected("nvr", {"user": "viewer", "error": "held", "until": time.time() + 50})
+        with self.assertRaisesRegex(h.ProtectError, "held"):
+            h.ProtectSession(self.console, self.config).thumbnail("ev1")
+        with h.sessions_lock():
+            h.set_rejected("nvr", {"user": "viewer", "error": "x", "until": time.time() - 5})
+        h.ProtectSession(self.console, self.config).thumbnail("ev1")
+        self.assertEqual(FakeConsole.logins, 2)
+        self.assertNotIn("nvr", h.load_rejected())
+
+    def test_a_save_that_ends_early_or_loses_its_console_leaves_nothing_behind(self):
+        server, out = self.timeline_server()
+        start = time.time() - 3600
+        bad = {"op": "save", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 99999, "quality": "low"}
+        server.serve([json.dumps(dict(bad, id=1)), json.dumps(dict(bad, id=2, quality="nonsense"))], wait=True)
+        self.assertFalse(self.replies(out)[1]["ok"] or self.replies(out)[2]["ok"])
+        self.assertEqual(server.saving, {})
+        # A console removed while its requests wait: they are answered.
+        server, out = self.timeline_server()
+        go = threading.Event()
+        server.handle = lambda request: go.wait(5)
+        with mock.patch.dict(h.TIMELINE_WORKERS, {"save": 1}):
+            server.admit(dict(bad, id="a"))
+            server.admit(dict(bad, id="b"))
+            os.remove(h.CONFIG_PATH)
+            server.refresh_config()
+            go.set()
+        self.assertIn("no longer set up", self.replies(out)["b"]["error"])
+        self.assertNotIn("b", server.saving)
+        self.assertEqual(server.pools, {})
 
     def test_a_failed_sign_in_is_held_back_when_nothing_can_be_written(self):
         # The runtime directory full: the failure is kept on disk instead,
