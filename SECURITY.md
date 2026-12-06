@@ -30,24 +30,43 @@ the source before installing. In short, this plugin:
   the field; it never stores, logs or puts it on a command line;
 - keeps fetched recordings in memory only (the runtime directory, mode
   0700), deleted at logout, when the console is removed, and at reboot.
+  Pictures and clips are written there only while an eighth of that
+  directory (which your whole session shares) stays free.
   A recording reaches disk only where you ask: `clip -o`, and `S` in the
   timeline, which saves a clip to `UniFi Protect` in your videos folder
-  (a file only you can read). Saved clips are yours: logout, removing a
-  console and uninstalling never delete them;
+  (a file only you can read). Every such destination must be a folder of
+  your own that nobody else can write in, reached through folders nobody
+  else can rename things in; a link on the way is followed only if it is
+  yours or root's. Saved clips are yours: logout, removing a console and
+  uninstalling never delete them;
 - carries video over TLS through a local relay that listens on 127.0.0.1
   only, serves only your own user, requires a per-session token, never
   hands players the console's stream alias, and refuses to redirect them
   anywhere else;
 - treats everything a console sends as untrusted: sizes, times and shapes
   are checked, text is shown as plain text and stripped of terminal escape
-  sequences. The panel's live view decodes the console's video inside the
-  shell process (the camera wall runs in its own process);
+  sequences. A clip must be an MP4 from its first byte to its last before
+  it is kept or played, and mpv is told to read it as a movie only;
+- **decodes a console's media inside the shell process in three places**:
+  the panel's live view (the camera's video stream), the panel's recordings
+  view (an event's clip, an MP4 file the console sent) and every picture
+  (snapshots, thumbnails, alert pictures; JPEG). A fault in Qt's or
+  FFmpeg's decoders there would take the bar and the lock screen with it.
+  Pictures are decoded within a fixed number of pixels whatever their
+  shape, and only for tiles on screen. The camera wall and the timeline
+  run in a process of their own, and the pop-out players are mpv;
+- stops live view when the session locks (Hyprland is asked every few
+  seconds while something plays): the panel leaves it, the wall and the
+  timeline stop their streams and mute;
 - keeps camera and console names, event times, stream URLs and secrets out
   of command lines, which other local users can read: they travel on stdin,
   in the environment (private to you), or to the notification service over
-  D-Bus. Command lines carry only ids: a console's short id (made from its
-  name when it was added) with Protect's camera id, and a console's address
-  during setup or when opening Protect in the browser;
+  D-Bus. Command lines carry only ids: a console's short id with Protect's
+  camera id. A console added from this version on gets an id that says
+  nothing; one added earlier keeps the id made from its name or address
+  then (remove it and add it again for a new one). Two exceptions: opening
+  Protect in the browser hands the console's address to `xdg-open`, and a
+  camera's name is on the command line if you type it there yourself;
 - installs no service, runs no code at install time, and never uses `sudo`;
   `uninstall.sh` stops what it started and, with `--purge`, signs out its
   recordings sessions (and says when a console did not confirm it).

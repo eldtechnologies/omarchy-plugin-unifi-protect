@@ -6170,6 +6170,12 @@ def cmd_doctor(args):
     config = load_config()
     report(config is not None, "config", CONFIG_PATH if config else "run `eld-unifi-protect setup`")
     report(shutil.which("mpv") is not None, "mpv installed (pop-out player)")
+    try:
+        runtime_room(0)
+        report(True, "room in the runtime folder (pictures and clips are kept there)")
+    except ProtectError as error:
+        # Why the panel's pictures stand still, when they do.
+        report(False, "room in the runtime folder", str(error))
     for console in (config or {}).get("consoles", []):
         print(f"\n{console['name']} ({console['host']})")
         store = "keyring" if console.get("keyStore") == "keyring" else f"file ({CONFIG_PATH})"
