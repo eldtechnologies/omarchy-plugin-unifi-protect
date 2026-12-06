@@ -39,7 +39,7 @@ import threading
 import time
 import traceback
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 API_BASE = "/proxy/protect/integration/v1"
 
@@ -167,6 +167,78 @@ def write_atomic(path, data, mode=0o600, cache=False):
         raise
 
 
+TOOL_SAID_BYTES = 64 * 1024     # kept of what another program prints
+
+
+class ToolTimeout(Exception):
+    """A program this helper ran did not finish in its time."""
+
+
+def run_tool(command, timeout, secret=None, keep=TOOL_SAID_BYTES, pass_fds=()):
+    """Run another program and wait for it: within a time, keeping only so much.
+
+    Returns (exit code, what it printed, what it said on stderr), the last
+    two as bytes of at most keep each; ToolTimeout when its time is up,
+    OSError when it cannot be started.
+
+    Every program this helper waits for is run here. It gets a session of
+    its own, and when it ends or its time is up that whole session is
+    killed: the deadline covers what it started, too. Its output is read
+    as it comes and dropped past keep. secret goes to its stdin (never a
+    command line), which is otherwise closed. Should something it started
+    have got away with a pipe still open, the reading thread is left
+    behind, not waited for.
+    """
+    process = subprocess.Popen(command, stdin=subprocess.PIPE if secret is not None else subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds,
+                               start_new_session=True)
+    said = (bytearray(), bytearray())
+
+    def listen(stream, into):
+        try:
+            while True:
+                chunk = stream.read1(4096)
+                if not chunk:
+                    return
+                into.extend(chunk[:keep - len(into)])
+        except (OSError, ValueError):
+            pass
+
+    listeners = [threading.Thread(target=listen, args=pair, daemon=True)
+                 for pair in zip((process.stdout, process.stderr), said)]
+    for listener in listeners:
+        listener.start()
+    expired, deadline, pause = False, time.monotonic() + timeout, 0.001
+    try:
+        if secret is not None:
+            try:
+                process.stdin.write(secret if isinstance(secret, bytes) else secret.encode())
+                process.stdin.close()
+            except OSError:
+                pass
+        # Waited for without taking its exit status yet: its pid, and so
+        # its session's, stays its own until the session has been killed.
+        while os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+            if time.monotonic() >= deadline:
+                expired = True
+                break
+            time.sleep(pause)
+            pause = min(pause * 2, 0.05)
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        code = process.wait()
+        for listener, stream in zip(listeners, (process.stdout, process.stderr)):
+            listener.join(2)
+            if not listener.is_alive():
+                stream.close()
+    if expired:
+        raise ToolTimeout()
+    return code, bytes(said[0]), bytes(said[1])
+
+
 def write_json(path, value):
     # allow_nan=False: NaN and Infinity are not JSON, and the panel's parser
     # rejects the whole file over one of them.
@@ -203,10 +275,12 @@ def _secret_tool(args, secret=None):
     if not tool:
         raise KeyringUnavailable("secret-tool is not installed (package libsecret)")
     try:
-        result = subprocess.run([tool, *args], input=secret, capture_output=True,
-                                text=True, timeout=10)
-    except subprocess.TimeoutExpired:
+        code, out, err = run_tool([tool, *args], 10, secret=secret)
+    except ToolTimeout:
         raise KeyringUnavailable("the keyring did not answer; is it locked?")
+    except OSError as error:
+        raise KeyringUnavailable(f"secret-tool could not be run: {error.strerror or error}")
+    result = subprocess.CompletedProcess(args, code, out.decode(errors="replace"), err.decode(errors="replace"))
     # Exit 1 with nothing on stderr means "no such item"; anything on stderr
     # means the Secret Service itself could not be reached.
     if result.returncode != 0 and result.stderr.strip():
@@ -1303,6 +1377,8 @@ def is_complete_jpeg(data):
 
 JPEG_MAX_SIDE = 8192            # pixels; the largest cameras are about 4000 across
 JPEG_MAX_PIXELS = 40_000_000
+JPEG_MIN_SIDE = 64              # a thumbnail is 320 across
+JPEG_MAX_ASPECT = 5             # the longer side over the shorter; a panorama is under 4
 
 
 def jpeg_size_ok(data):
@@ -1312,6 +1388,14 @@ def jpeg_size_ok(data):
     megabyte can declare 959 x 65500 pixels, a quarter of a gigabyte once
     decoded, in the desktop shell, for every tile. The size is read the
     way a decoder finds it: marker by marker, up to the first scan.
+
+    Nor is a small picture a cheap one. The shell decodes a picture at its
+    tile's width and keeps its shape, so a sliver 32 x 4000 is enlarged
+    thirty times each way: half a gigabyte from a few hundred bytes. The
+    shape is bounded as well as the size: no side under JPEG_MIN_SIDE, and
+    neither more than JPEG_MAX_ASPECT times the other. Whatever is let
+    through then costs, at a tile's width, at most that many times a
+    square would.
     """
     at, end = 2, len(data)
     while at < end:
@@ -1339,11 +1423,12 @@ def jpeg_size_ok(data):
             height = int.from_bytes(data[at + 3:at + 5], "big")
             width = int.from_bytes(data[at + 5:at + 7], "big")
             # A height of 0 leaves it to a later marker: not from a camera.
-            return (0 < width <= JPEG_MAX_SIDE and 0 < height <= JPEG_MAX_SIDE
-                    and width * height <= JPEG_MAX_PIXELS)
+            return (JPEG_MIN_SIDE <= width <= JPEG_MAX_SIDE and JPEG_MIN_SIDE <= height <= JPEG_MAX_SIDE
+                    and width * height <= JPEG_MAX_PIXELS
+                    and max(width, height) <= JPEG_MAX_ASPECT * min(width, height))
         at += length
     # No frame at all: nothing a decoder would make a picture of.
-    return True
+    return False
 
 
 # ---- alerts --------------------------------------------------------------
@@ -1368,6 +1453,7 @@ ALERT_IMAGES_DIR = os.path.join(RUNTIME_DIR, "alerts")
 EVENT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 ALERT_IMAGE = re.compile(r"[A-Za-z0-9_-]{1,64}\.jpg")
 NOTIFY_EVERY = 60   # seconds; at most one notification per camera per minute
+NOTIFICATIONS_AWAITED = 8   # whose "Watch live" is still listened for, each on a bus connection
 CAPTURE_EVERY = 5   # seconds; at most one alert snapshot per camera
 CAPTURE_WAIT = 4    # seconds a notification waits for its picture
 CAPTURES_AT_ONCE = 2    # per console; a few more may wait their turn
@@ -1884,6 +1970,11 @@ class DBusConnection:
         self.writer.close()
 
 
+def plain_text(text):
+    """Text for a notification, without what a service may read as markup."""
+    return str(text).translate({ord("<"): " ", ord(">"): " ", ord("&"): "+"})
+
+
 def notify_body(summary, body, image, actions, timeout_ms=-1):
     """The body of Notify(susssasa{sv}i)."""
     out = DBusWriter()
@@ -1973,6 +2064,7 @@ class AlertListener:
         self.tasks = {}
         self.notify_enabled = True
         self.last_notified = {}      # camera uid -> time of its last notification
+        self.awaited = collections.deque()   # notifications shown, still listened to
         self.last_captured = {}      # camera uid -> time of its last alert snapshot
         self.recent = {}             # camera uid -> times of its latest new alerts
         self.dirty = False           # alerts changed since the last save
@@ -2162,7 +2254,7 @@ class AlertListener:
             if not path:
                 raise ProtectError("unsafe alert id")
             os.makedirs(ALERT_IMAGES_DIR, mode=0o700, exist_ok=True)
-            write_atomic(path, data)
+            write_atomic(path, data, cache=True)
             alert["image"] = name
             self.save()
         except (ProtectError, OSError, RuntimeError):
@@ -2181,17 +2273,27 @@ class AlertListener:
         self.last_notified[camera["uid"]] = now
         console = next((c for c in self.config["consoles"] if c["id"] == console_id), None)
         try:
-            asyncio.get_running_loop().create_task(self.send_notification(console, camera, alert))
+            task = asyncio.get_running_loop().create_task(self.send_notification(console, camera, alert))
         except RuntimeError:
-            pass  # no event loop (called outside the listener)
+            return  # no event loop (called outside the listener)
+        # Each waits up to an hour for its button, holding a connection to
+        # the bus: only the newest few do. An older one stays on screen;
+        # its button is no longer answered.
+        self.awaited = collections.deque(t for t in self.awaited if not t.done())
+        self.awaited.append(task)
+        while len(self.awaited) > NOTIFICATIONS_AWAITED:
+            self.awaited.popleft().cancel()
 
     async def send_notification(self, console, camera, alert):
         # The snapshot taken for the alert log is the notification's picture.
         image = alert_image_path(alert.get("image"))
         what = {"person": "Person", "vehicle": "Vehicle", "animal": "Animal",
                 "package": "Package", "ring": "Doorbell", "motion": "Motion"}.get(alert["kind"], alert["kind"])
-        summary = f"Doorbell at {camera['name']}" if alert["kind"] == "ring" else f"{what} at {camera['name']}"
-        body = f"{camera['consoleName']} · {time.strftime('%H:%M', time.localtime(alert['start']))}"
+        # Names come from consoles: shown as plain words, whatever a
+        # notification service makes of markup.
+        name = plain_text(camera["name"])
+        summary = f"Doorbell at {name}" if alert["kind"] == "ring" else f"{what} at {name}"
+        body = f"{plain_text(camera['consoleName'])} · {time.strftime('%H:%M', time.localtime(alert['start']))}"
         # Straight to the notification service: nothing private in an argv.
         try:
             chosen = await send_desktop_notification(summary, body, image, ["live", "Watch live"])
@@ -2462,40 +2564,17 @@ def run_media(command, what, timeout=MEDIA_SECONDS, pass_fds=()):
     """Run ImageMagick or ffmpeg for demo mode, within a time and a size.
 
     Its output is not wanted and what it says of a failure is kept only up
-    to a few kilobytes, the rest read and dropped; one that hangs is killed
-    when its time is up, so it does not hold up what waits for it.
+    to a few kilobytes; one that hangs is killed when its time is up, with
+    whatever it started, so it does not hold up what waits for it.
     """
     try:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.PIPE, pass_fds=pass_fds)
+        code, _, said = run_tool(command, timeout, keep=MEDIA_SAID_BYTES, pass_fds=pass_fds)
+    except ToolTimeout:
+        raise ProtectError(f"{what} took too long and was stopped")
     except OSError as error:
         raise ProtectError(f"{what} failed: {error.strerror or error}")
-    said = bytearray()
-
-    def listen():
-        try:
-            while True:
-                chunk = process.stderr.read(4096)
-                if not chunk:
-                    return
-                said.extend(chunk[:MEDIA_SAID_BYTES - len(said)])
-        except (OSError, ValueError):
-            pass    # closed under it: something the tool started still held the pipe
-
-    listener = threading.Thread(target=listen, daemon=True)
-    listener.start()
-    try:
-        code = process.wait(timeout)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
-        raise ProtectError(f"{what} took too long and was stopped")
-    finally:
-        # Ended or killed, its end of the pipe is closed: the listener is done.
-        listener.join(5)
-        process.stderr.close()
     if code:
-        raise ProtectError(f"{what} failed: {bytes(said).decode(errors='replace').strip()}")
+        raise ProtectError(f"{what} failed: {said.decode(errors='replace').strip()}")
 
 
 def demo_camera_id(slug):
@@ -3765,7 +3844,7 @@ def recordings_for(config, uid, hours=24, motion=False):
                     if len(data) > budget["left"]:
                         return dict(event, thumb="")
                     budget["left"] -= len(data)
-                write_atomic(path, data)
+                write_atomic(path, data, cache=True)
             except (ProtectError, OSError):
                 return dict(event, thumb="")
         return dict(event, thumb=path)
@@ -4744,6 +4823,11 @@ def mpv_clip_command(player, sound=True):
         "--keep-open=yes",
         "--x11-name=eld-unifi-protect",
         "--wayland-app-id=eld-unifi-protect",
+        # The clip is a console's file. Left to itself mpv decides what a
+        # file is, and opens one it does not know as a movie as an archive,
+        # playing what a playlist inside names. Read by FFmpeg's demuxers
+        # only, it is a movie or it is refused.
+        "--demuxer=lavf",
         "--playlist=-",
     ]
 
@@ -5129,6 +5213,37 @@ def load_index():
         return {}
 
 
+SNAPSHOT_ROUND = 60     # seconds in which a console's cameras are begun, each round
+WALL_RESOLVE = 30       # likewise, for the stream addresses a wall opens with
+
+
+def each_console(items, work, workers, seconds):
+    """work(item) for every item (a camera), console by console; yields (item, result).
+
+    Each console's items are worked on its own few threads, and none is
+    begun once that console's seconds are up (its result is then None). A
+    console slow to answer, or one listing hundreds of cameras, takes its
+    own time and nobody else's: the others' results are yielded as soon
+    as they are done.
+    """
+    groups = {}
+    for item in items:
+        groups.setdefault(item.get("console"), []).append(item)
+
+    def console_round(group):
+        deadline = time.monotonic() + seconds
+
+        def one(item):
+            return work(item) if time.monotonic() < deadline else None
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(zip(group, pool.map(one, group)))
+
+    with ThreadPoolExecutor(max_workers=max(1, len(groups))) as pool:
+        for done in as_completed([pool.submit(console_round, group) for group in groups.values()]):
+            yield from done.result()
+
+
 def refresh_snapshots(config, cameras, index):
     if plugin_gone():
         return
@@ -5158,18 +5273,25 @@ def refresh_snapshots(config, cameras, index):
                 return None
             if plugin_gone():
                 return None
-            write_atomic(snapshot_path(camera["uid"]), data)
+            write_atomic(snapshot_path(camera["uid"]), data, cache=True)
             return camera["uid"]
         except (ProtectError, OSError):
             pass    # a camera that fails, or a full disk, skips this round
         return None
 
-    # A handful of workers: enough that one slow camera does not stretch
-    # the refresh for the rest, few enough not to trip the API rate limit.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for uid in pool.map(grab, cameras):
-            if uid:
-                index[uid] = time.time()
+    # A handful of workers per console: enough that one slow camera does
+    # not stretch the refresh for the rest, few enough not to trip the API
+    # rate limit. The index is written as each console is done, so the
+    # panel shows the others' pictures without waiting for the slowest.
+    console, written = None, True
+    for camera, uid in each_console(cameras, grab, 3, SNAPSHOT_ROUND):
+        if camera.get("console") != console and not written and not plugin_gone():
+            write_json(SNAP_INDEX, index)
+            written = True
+        console = camera.get("console")
+        if uid:
+            index[uid] = time.time()
+            written = False
     # Snapshots of cameras no longer listed go: nothing a console once
     # listed stays in memory for good.
     listed = {c["uid"] for c in cameras}
@@ -6074,8 +6196,10 @@ def register_wall_window_rule(title=WALL_WINDOW_TITLE, name="wall"):
     hyprctl = shutil.which("hyprctl")
     if not hyprctl:
         return
-    subprocess.run([hyprctl, "eval", rule], stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, timeout=5, check=False)
+    try:
+        run_tool([hyprctl, "eval", rule], 5, keep=0)
+    except (ToolTimeout, OSError):
+        pass    # best effort: the window opens all the same
 
 
 def cmd_wall(args):
@@ -6106,12 +6230,13 @@ def cmd_timeline(args):
     except ProtectError as error:
         # Started from the panel or a keybinding, nobody reads stderr.
         if not sys.stderr.isatty():
-            notifier = shutil.which("notify-send")
-            if notifier:
-                subprocess.run([notifier, "-a", "UniFi Protect", "--", "Timeline",
-                                clean_text(str(error), "could not open", 300)],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=5, check=False)
+            # Straight to the notification service, as alerts go: what
+            # went wrong may name a console, and is in no command line.
+            try:
+                asyncio.run(asyncio.wait_for(send_desktop_notification(
+                    "Timeline", plain_text(clean_text(str(error), "could not open", 300))), 5))
+            except (OSError, ProtectError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError):
+                pass
         raise
 
 
@@ -6181,8 +6306,9 @@ def open_wall(args, timeline):
         except Exception:      # one console's nonsense must not stop the wall
             return dict(camera, error="console sent something unexpected")
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        tiles = list(pool.map(resolve, cameras))
+    resolved = {camera["uid"]: tile for camera, tile in each_console(cameras, resolve, 2, WALL_RESOLVE)}
+    tiles = [resolved.get(camera["uid"]) or dict(camera, error="the console was too slow to answer")
+             for camera in cameras]
 
     # The URLs embed per-camera access tokens: keep the file private.
     wall_config = TIMELINE_CONFIG if timeline else WALL_CONFIG

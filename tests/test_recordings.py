@@ -27,7 +27,9 @@ from unittest import mock
 import helpers
 from helpers import helper as h
 
-JPEG = b"\xff\xd8" + b"thumb" + b"\xff\xd9"
+# A JPEG that says its size (640 x 360), as a camera's does.
+JPEG = (b"\xff\xd8\xff\xc0\x00\x11\x08" + (360).to_bytes(2, "big") + (640).to_bytes(2, "big")
+        + bytes(10) + b"thumb\xff\xd9")
 def box(kind, body):
     return (8 + len(body)).to_bytes(4, "big") + kind + body
 
