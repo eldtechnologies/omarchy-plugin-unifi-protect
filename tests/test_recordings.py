@@ -195,9 +195,10 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         FakeConsole.login_status, FakeConsole.no_cookie, FakeConsole.refuse_sessions = None, False, False
         # The fake clips here are MP4 in shape only: FFmpeg's word on them
         # is stood in for, except where a test is about it.
-        movie = mock.patch.object(h, "opens_as_movie", return_value=True)
-        movie.start()
-        self.addCleanup(movie.stop)
+        for stand_in in (mock.patch.object(h, "opens_as_movie", return_value=True),
+                         mock.patch.object(h, "need_ffprobe")):      # a test machine may have no ffmpeg
+            stand_in.start()
+            self.addCleanup(stand_in.stop)
         for path in (h.SESSIONS_PATH, h.REJECTED_PATH, h.CONFIG_PATH):
             if os.path.exists(path):
                 os.remove(path)
@@ -389,6 +390,17 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
             shutil.rmtree(saved, ignore_errors=True)
         finally:
             shutil.rmtree(folder, ignore_errors=True)
+
+    def test_saving_says_at_once_when_it_cannot_check_the_clip(self):
+        # Not after the console has sent an hour of video.
+        mock.patch.stopall()
+        server, out = self.timeline_server()
+        start = time.time() - 3600
+        with mock.patch.object(h.shutil, "which", return_value=None):
+            server.handle({"id": 1, "op": "save", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 5,
+                           "quality": "low"})
+        self.assertIn("ffprobe", self.replies(out)[1]["error"])
+        self.assertNotIn(("GET", "/proxy/protect/api/video/export"), FakeConsole.log)
 
     def test_a_saved_clip_never_replaces_a_file(self):
         # The name was free when it was chosen; by the end of the export
