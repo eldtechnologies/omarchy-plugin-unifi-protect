@@ -41,6 +41,19 @@ ShellRoot {
     copy[key] = url
     freshUrls = copy
   }
+  // When the helper last said the relay behind an address is running: for
+  // every address at once as the last thing before it wrote this window's
+  // config (its own time, in the config; none there means not vouched
+  // for), and for one camera's each time the helper is asked.
+  // The relay stays up at least a minute after the helper has looked, so
+  // an address may be connected to for half of that; past it, the helper
+  // is asked first (Stream.connect).
+  property real vouchedAtStart: 0
+  property var vouchedAt: ({})
+  readonly property int vouchedFor: 30000
+  function vouched(key) {
+    return Date.now() - Math.max(vouchedAt[key] || 0, vouchedAtStart) < vouchedFor
+  }
   property string gridQuality: "low"
   property string focusQuality: "high"
   readonly property MediaDevices mediaDevices: MediaDevices {}
@@ -737,6 +750,10 @@ ShellRoot {
         shell.timeline = data.timeline === true
         shell.playbackQuality = data.playbackQuality || "low"
         shell.consoleNames = data.consoles || {}
+        // The helper's time, never later than now; without one, nothing
+        // is taken as vouched for.
+        shell.vouchedAtStart = typeof data.vouchedAt === "number" && data.vouchedAt > 0
+          ? Math.min(Date.now(), data.vouchedAt * 1000) : 0
         shell.cameras = data.cameras || []
         if (shell.timeline && typeof data.at === "number") shell.seekTo(data.at, true)
       } catch (error) {
@@ -814,16 +831,28 @@ ShellRoot {
       retry.restart()
     }
 
+    // To an address the helper has vouched for just now, straight away;
+    // to any other only by way of the helper (reconnect). A tile made
+    // later (another page, an enlarged camera, the timeline going back to
+    // live) has an address from when the window opened, and the relay may
+    // have stopped since: its port is then anybody's to listen on. (A
+    // file, in demo mode, is no relay's address.)
+    function connect() {
+      if (playUrl === "") return
+      if (playUrl.indexOf("rtsp://") !== 0 || shell.vouched(key)) start()
+      else reconnect()
+    }
+
     // Another camera (the enlarged view flips) starts afresh.
     onKeyChanged: { failures = 0; retry.stop() }
-    onPlayUrlChanged: start()
-    Component.onCompleted: start()
+    onPlayUrlChanged: connect()
+    Component.onCompleted: connect()
 
     // Nothing streams behind a locked screen; it starts again after.
     readonly property bool held: shell.locked
     onHeldChanged: {
       if (held) { retry.stop(); player.stop(); player.source = "" }
-      else reconnect()      // the relay may have gone meanwhile: by the helper
+      else connect()        // the relay may have gone meanwhile: by the helper
     }
 
     // A frame to look at while the stream connects.
@@ -891,9 +920,13 @@ ShellRoot {
       player.stop()
       if (shell.locked) return        // started again when unlocked
       if (shell.cli === "" || stream.uid === "") { stream.start(); return }
-      if (refresh.running) {          // another camera's answer is awaited: in a moment
-        retry.interval = 3000
-        retry.restart()
+      if (refresh.running) {
+        // This camera's answer is on its way and starts the stream; for
+        // another camera's, asked again in a moment.
+        if (refresh.forKey !== stream.key) {
+          retry.interval = 3000
+          retry.restart()
+        }
         return
       }
       refresh.forKey = stream.key
@@ -904,11 +937,16 @@ ShellRoot {
     }
 
     // The helper answers in seconds; one that has not in half a minute is
-    // ended, and the tile tries again later.
+    // ended, and the tile tries again later. One that could not even be
+    // started (the plugin's files replaced under an open window) gives no
+    // answer either: counted as a failure here, so the tile tries again.
     Timer {
       id: refreshWait
       interval: 30000
-      onTriggered: if (refresh.running) refresh.signal(9)
+      onTriggered: {
+        if (refresh.running) refresh.signal(9)
+        else { stream.counted = false; stream.failed("") }
+      }
     }
 
     Process {
@@ -925,14 +963,22 @@ ShellRoot {
           return
         }
         var fresh = refreshOut.text.trim()
-        if (exitCode !== 0) {
-          // No word from the helper: nothing is reconnected to; later.
+        retry.stop()
+        if (exitCode === 0 && /^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(fresh)) {
+          // The helper has just seen to the relay behind this address.
+          shell.vouchedAt[forKey] = Date.now()
+          // Against the address in use now, not the one asked about: a
+          // twin tile's answer may have changed it meanwhile.
+          if (fresh !== stream.playUrl) shell.setFreshUrl(forKey, fresh)   // playUrl changes and starts it
+          else stream.start()
+        } else if (exitCode === 0 && fresh === stream.playUrl && fresh.indexOf("file:///") === 0) {
+          stream.start()        // demo mode's file
+        } else {
+          // No word from the helper, or none that is an address of ours:
+          // nothing is connected to; later.
           stream.counted = false
           stream.failed("")
-        } else if (/^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(fresh) && fresh !== stale)
-          shell.setFreshUrl(forKey, fresh)      // playUrl changes and starts it
-        else
-          stream.start()
+        }
       }
     }
 

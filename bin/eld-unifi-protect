@@ -88,7 +88,7 @@ def plugin_version():
     manifest = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "manifest.json")
     try:
         with open(manifest) as handle:
-            return json.load(handle).get("version", "unknown")
+            return load_json(handle).get("version", "unknown")
     except (OSError, ValueError):
         return "unknown"
 
@@ -248,6 +248,17 @@ def run_tool(command, timeout, secret=None, keep=TOOL_SAID_BYTES, pass_fds=()):
     return code, bytes(said[0]), bytes(said[1])
 
 
+OWN_FILE_MAX = 16 * 1024 * 1024     # the largest of the helper's own JSON files is far below
+
+
+def load_json(handle):
+    """json.load for the helper's own files: one past OWN_FILE_MAX is not read whole."""
+    text = handle.read(OWN_FILE_MAX + 1)
+    if len(text) > OWN_FILE_MAX:
+        raise json.JSONDecodeError("the file is too long", "", 0)
+    return json.loads(text)
+
+
 def write_json(path, value):
     # allow_nan=False: NaN and Infinity are not JSON, and the panel's parser
     # rejects the whole file over one of them.
@@ -380,7 +391,7 @@ def load_config(keys=True, demo=True):
         return demo_config()
     try:
         with open(CONFIG_PATH) as handle:
-            config = json.load(handle)
+            config = load_json(handle)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as error:
@@ -590,7 +601,7 @@ STREAM_CACHE_LOCK = threading.Lock()
 def load_stream_cache():
     try:
         with open(STREAM_CACHE) as handle:
-            return json.load(handle)
+            return load_json(handle)
     except (OSError, ValueError):
         return {}
 
@@ -634,7 +645,7 @@ STREAM_PORT = 7441
 def read_relay_info():
     try:
         with open(RELAY_INFO) as handle:
-            return json.load(handle)
+            return load_json(handle)
     except (OSError, ValueError):
         return {}
 
@@ -746,7 +757,7 @@ def record_enabled_streams(console_id, camera_id, qualities):
         with file_lock(os.path.join(RUNTIME_DIR, "enabled-streams.lock"), ENABLED_STREAMS_LOCK):
             try:
                 with open(ENABLED_STREAMS_PATH) as handle:
-                    data = json.load(handle)
+                    data = load_json(handle)
             except (OSError, ValueError):
                 data = {}
             if not isinstance(data, dict):
@@ -763,7 +774,7 @@ def cmd_enabled_streams(args):
     """List the RTSPS streams this plugin switched on in Protect."""
     try:
         with open(ENABLED_STREAMS_PATH) as handle:
-            data = json.load(handle)
+            data = load_json(handle)
     except (OSError, ValueError):
         data = {}
     names = {c.get("uid"): f"{c.get('name')} ({c.get('consoleName')})"
@@ -811,7 +822,7 @@ def forget_streams(console):
 def load_relay_routes():
     try:
         with open(RELAY_ROUTES) as handle:
-            routes = json.load(handle)
+            routes = load_json(handle)
         return routes if isinstance(routes, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -1713,7 +1724,7 @@ def read_ack():
     clock for ordering: see cleared_by)."""
     try:
         with open(ALERTS_ACK_PATH) as handle:
-            ack = json.load(handle)
+            ack = load_json(handle)
     except (OSError, ValueError):
         return {}
     return ack if isinstance(ack, dict) else {}
@@ -1741,7 +1752,7 @@ def prune_alert_images(keep):
 def load_alerts():
     try:
         with open(ALERTS_PATH) as handle:
-            alerts = json.load(handle).get("alerts", [])
+            alerts = load_json(handle).get("alerts", [])
     except (OSError, ValueError, AttributeError):
         return []
     # Only alerts with a valid event ID, and an image only if its name is safe.
@@ -2113,7 +2124,7 @@ class AlertListener:
         self.notify_enabled = True
         self.last_notified = {}      # camera uid -> time of its last notification
         self.listening = 0           # notifications whose button is being listened for
-        self.notifying = set()       # their tasks, until done
+        self.notifying = set()       # their tasks, and the captures', until done
         self.last_captured = {}      # camera uid -> time of its last alert snapshot
         self.recent = {}             # camera uid -> times of its latest new alerts
         self.dirty = False           # alerts changed since the last save
@@ -2259,7 +2270,9 @@ class AlertListener:
     def on_new_alert(self, console_id, camera, alert):
         """Snapshot the moment for the alert log, then notify."""
         try:
-            asyncio.get_running_loop().create_task(self.capture(console_id, camera, alert))
+            task = asyncio.get_running_loop().create_task(self.capture(console_id, camera, alert))
+            self.notifying.add(task)    # held until done, as the notifications' are
+            task.add_done_callback(self.notifying.discard)
         except RuntimeError:
             pass  # no event loop (called outside the listener)
 
@@ -2276,6 +2289,8 @@ class AlertListener:
             # arrive before any of them does.
             self.capturing[console_id] = self.capturing.get(console_id, 0) + 1
             picture = asyncio.ensure_future(self.take_picture(console, camera, alert))
+            self.notifying.add(picture)     # held until done, whatever becomes of this task
+            picture.add_done_callback(self.notifying.discard)
             # The notification waits a moment for its picture, never
             # longer: a console slow with snapshots (they can take minutes
             # to fail) must not hold back the news, its own or another's.
@@ -3055,7 +3070,7 @@ REJECTED_PATH = os.path.join(STATE_DIR, "login-rejected.json")
 def load_rejected():
     try:
         with open(REJECTED_PATH) as handle:
-            data = json.load(handle)
+            data = load_json(handle)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -3078,6 +3093,7 @@ def sessions_lock():
     return file_lock(os.path.join(RUNTIME_DIR, "sessions.lock"), SESSIONS_THREAD_LOCK)
 LOGIN_RETRY_AFTER = 600   # seconds before helpers try a rejected login again
 LOGIN_UNANSWERED_WAIT = 60  # after a sign-in the console did not answer through
+LOGIN_NEEDS = 20            # seconds a sign-in is given at the least; with fewer left it is not begun
 RECORDINGS_DIR = os.path.join(RUNTIME_DIR, "recordings")
 CLIPS_DIR = os.path.join(RUNTIME_DIR, "clips")
 CLIP_PAD = 3                # seconds of context either side of an event
@@ -3207,7 +3223,7 @@ def clear_login(console, config=None):
 def load_sessions():
     try:
         with open(SESSIONS_PATH) as handle:
-            sessions = json.load(handle)
+            sessions = load_json(handle)
         return sessions if isinstance(sessions, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -3378,30 +3394,46 @@ def opens_as_movie(file):
 
 
 class Stop:
-    """Lets another thread end an export under way."""
+    """Lets another thread end a request's work with a console: now, wherever it is.
+
+    Every connection made for the request is shown to it (watch) before
+    anything is sent, and all of them are cut when it is told to stop;
+    the work also looks at `wanted` between its steps. `why` says whether
+    the window cancelled it or its playhead moved on.
+    """
 
     def __init__(self):
         self.wanted = False
-        self.conn = None
+        self.why = None
+        self.conns = []
         self.lock = threading.Lock()
 
     def watch(self, conn):
         with self.lock:
-            self.conn = conn
+            # Those done with stay harmless to cut; a request makes a
+            # limited number (an index: one per camera, and the list).
+            self.conns.append(conn)
             wanted = self.wanted
-        if wanted and conn is not None:
+        if wanted:
             conn.cut()
 
-    def now(self):
+    def now(self, why="cancelled"):
         with self.lock:
-            self.wanted = True
-            conn = self.conn
-        if conn is not None:
+            if not self.wanted:
+                self.wanted, self.why = True, why
+            conns = list(self.conns)
+        for conn in conns:
             conn.cut()
+
+
+# The Stop of the request a thread is working on, for the requests to a
+# console made on the way (ProtectSession._send): set by the timeline
+# server for its workers, and by an index for the threads it starts.
+WORK = threading.local()
 
 
 class Stopped(Exception):
-    """An export ended because nobody wants it any more."""
+    """Work for a console ended because nobody wants it any more."""
 
 
 def clip_path(uid, start, end, quality):
@@ -3539,7 +3571,9 @@ class ProtectSession:
             payload = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
         conn = PinnedHTTPSConnection(self.name, self.port, self.pin, timeout or self.timeout, deadline)
-        if stop is not None:
+        if stop is None:
+            stop = getattr(WORK, "stop", None)      # the request this thread works on
+        if stop:
             # Before anything is sent: a stop reaches the request while it
             # connects and while it waits for the console's first byte.
             stop.watch(conn)
@@ -3556,14 +3590,17 @@ class ProtectSession:
             # Exception text can quote the console (a bad status line).
             raise ProtectError(f"cannot reach {self.host}: {clean_text(str(error), 'no answer', 200)}")
 
-    def login(self):
+    def login(self, within=60):
+        """Sign in, in at most `within` seconds (of the request it is for)."""
         password = login_password(self.console)
         if not password:
             raise ProtectError("the login password is missing; run `eld-unifi-protect login` again")
         try:
+            # Never stopped midway (stop=False): a sign-in cut short would
+            # count as one that failed, and hold the next one back.
             conn, response = self._send("POST", "/api/auth/login", body={
                 "username": self.console["loginUser"], "password": password,
-                "rememberMe": False, "token": ""})
+                "rememberMe": False, "token": ""}, deadline=max(1.0, min(60.0, within)), stop=False)
             try:
                 data = read_body(response, 64 * 1024)
                 cookies = response.headers.get_all("Set-Cookie") or []
@@ -3640,7 +3677,7 @@ class ProtectSession:
         if session.get("csrf"):
             headers["X-CSRF-Token"] = session["csrf"]
         try:
-            conn, response = self._send("POST", "/api/auth/logout", body={}, headers=headers)
+            conn, response = self._send("POST", "/api/auth/logout", body={}, headers=headers, stop=False)
             conn.finish()
             return 200 <= response.status < 300
         except ProtectError:
@@ -3652,15 +3689,28 @@ class ProtectSession:
         Signs in when there is no session or it has run out, and once more if
         the console turns the saved one down. Never retries a failed sign-in:
         UniFi OS locks accounts out after a burst of those.
+
+        deadline is for all of it, by the clock: a sign-in on the way and a
+        second try are given what is left of it, not the whole again. A
+        sign-in is not begun with less than LOGIN_NEEDS seconds left.
         """
+        started = time.monotonic()
+
+        def left():
+            return max(1.0, deadline - (time.monotonic() - started))
         for attempt in range(2):
             with self.lock:
                 if self.login_error:
                     raise (LoginRejected if self.login_rejected else ProtectError)(self.login_error)
                 fresh = False
                 if not self.session or self.session.get("expires", 0) < time.time() + 60:
+                    if deadline - (time.monotonic() - started) < LOGIN_NEEDS:
+                        # Too little of the request's time is left to sign
+                        # in: the password is not sent only to be cut off,
+                        # which would count as a sign-in that failed.
+                        raise ProtectError("the console was too slow to answer; try again")
                     try:
-                        self.login()
+                        self.login(within=left())
                     except ProtectError as error:
                         self.login_error = str(error)
                         self.login_rejected = self.login_rejected or isinstance(error, LoginRejected)
@@ -3673,7 +3723,7 @@ class ProtectSession:
             if session.get("csrf"):
                 headers["X-CSRF-Token"] = session["csrf"]
             conn, response = self._send("GET", PRIVATE_API + path, params=params,
-                                        headers=headers, timeout=timeout, deadline=deadline, stop=stop)
+                                        headers=headers, timeout=timeout, deadline=left(), stop=stop)
             if response.status == 401 and attempt == 0 and not fresh:
                 # A saved session the console no longer knows: once more,
                 # signed in anew.
@@ -3852,6 +3902,10 @@ class ProtectSession:
                 # Saved where any player may open it: a movie to FFmpeg, too.
                 if dir_fd is not None and not opens_as_movie(out):
                     raise ProtectError("what the console sent is not a movie a player can read; not saved")
+                # The last moment it can be called off: once it has its
+                # name it is kept, and answered as saved.
+                if stop is not None and stop.wanted:
+                    raise Stopped()
                 new.publish()
                 return os.path.join(os.path.dirname(path), new.name) if dir_fd is not None else path
         except http.client.HTTPException:
@@ -4049,6 +4103,7 @@ TIMELINE_CLIP_SECONDS = 60      # the longest stretch one request may export (th
 TIMELINE_CLIP_MAX_BYTES = 200 * 1024 * 1024     # one clip; a minute of 4K is about 50 MB
 TIMELINE_FETCHING_MAX_BYTES = 300 * 1024 * 1024  # all clips being fetched at once
 TIMELINE_FETCH_ROOM = 32 * 1024 * 1024          # what must be free of that to start another
+TIMELINE_FETCH_SHARE_MIN = 96 * 1024 * 1024     # the least one console's part of it is
 # A saved clip may be 2 GB over a slow link (a remote site): an hour for it.
 SAVED_CLIP_DEADLINE = 3600
 TIMELINE_CLIPS_KEEP = 80
@@ -4063,6 +4118,7 @@ TIMELINE_CONSOLES = 32          # consoles one window is served for
 TIMELINE_LINE = 64 * 1024       # bytes in one request
 TIMELINE_REPLY = 2 * 1024 * 1024    # and in one answer
 TIMELINE_INDEX_EVENTS = 16000   # in one answer, shared among its cameras
+TIMELINE_INDEX_SECONDS = 180    # in which a console's cameras are begun, for one answer
 # Stills, all of them together: for the cameras shown, two each.
 TIMELINE_STILLS_BYTES = 96 * 1024 * 1024
 TIMELINE_STILLS_KEPT = 160      # (camera, slot) pairs
@@ -4081,13 +4137,19 @@ def timeline_target(config, uid):
     return console, camera_id
 
 
-def timeline_index(config, uids, hours=TIMELINE_HOURS, session_for=None, events=TIMELINE_EVENTS):
+def timeline_index(config, uids, hours=TIMELINE_HOURS, session_for=None, events=TIMELINE_EVENTS,
+                   stop=None, seconds=None):
     """Per camera: where footage exists and what was detected, for the lanes.
 
     session_for gives the signed-in session of a console; the server passes
     its own, so that everything it fetches shares one sign-in per console.
     events: the most events listed per camera, newest first.
+    stop: a Stop for the requests made on the way, in whichever thread.
+    seconds: the time in which a camera's events are still begun
+    (TIMELINE_INDEX_SECONDS); a camera not reached by then says so, and
+    the whole of it ends within that and one request more.
     """
+    begin_by = time.monotonic() + (TIMELINE_INDEX_SECONDS if seconds is None else seconds)
     session_for = session_for or (lambda console: ProtectSession(console, config))
     now = time.time()
     by_console = {}
@@ -4100,6 +4162,7 @@ def timeline_index(config, uids, hours=TIMELINE_HOURS, session_for=None, events=
     cameras = {}
 
     def one_console(entry):
+        WORK.stop = stop
         console, wanted = entry
         if not has_login(console):
             return {uid: {"needsLogin": True, "console": console["id"], "events": []} for uid, _ in wanted}
@@ -4108,8 +4171,12 @@ def timeline_index(config, uids, hours=TIMELINE_HOURS, session_for=None, events=
             modes = session.recording_modes()
 
             def one_camera(pair):
+                WORK.stop = stop
                 uid, camera_id = pair
                 mode = modes.get(camera_id) or {"coverage": "unknown", "from": None}
+                if time.monotonic() > begin_by:
+                    return uid, dict(mode, console=console["id"], events=[],
+                                     error="the console was too slow to answer for every camera")
                 found = session.events(camera_id, now - hours * 3600, now, motion=True, limit=events)
                 return uid, dict(mode, console=console["id"],
                                  events=[{"kind": e["kind"], "start": e["start"], "end": e["end"]}
@@ -4629,7 +4696,8 @@ class TimelineServer:
         self.sessions = {}      # console id -> (session, made at)
         self.clip_locks = {}    # path -> [lock, users]
         self.save_locks = {}    # console id -> lock: a console exports one save at a time
-        self.saving = {}        # request id -> Stop, of saves under way
+        self.stops = {}         # request id -> Stop, from when it is taken on until it is answered
+        self.fetching_of = {}   # console id -> bytes of its clips being fetched
         self.saving_names = set()   # paths saves under way will take
         self.fetching = 0       # bytes of clips being fetched
         self.saved_to = None    # the folder a save is writing in
@@ -4717,7 +4785,7 @@ class TimelineServer:
             # What waited there is answered: the window is not left waiting.
             for request in pool.close():
                 with self.lock:
-                    self.saving.pop(request.get("id"), None)
+                    self.stops.pop(request.get("id"), None)
                 self.reply(request.get("id"), ok=False, error="that console is no longer set up")
 
     def make(self, folder):
@@ -4739,9 +4807,16 @@ class TimelineServer:
 
     def handle(self, request):
         request_id = request.get("id") if isinstance(request, dict) else None
+        # Its Stop was made when it was taken on (admit), so that a cancel
+        # finds it at any moment from then until it is answered here.
+        with self.lock:
+            stop = self.stops.setdefault(request_id, Stop()) if isinstance(request_id, (int, str)) else Stop()
+        WORK.stop = stop
         try:
             op = request.get("op")
             self.refresh_config()
+            if stop.wanted:
+                raise Stopped()
             if op == "index":
                 # One console's cameras: the window asks console by console.
                 console_id = self.console_of(request)
@@ -4750,20 +4825,24 @@ class TimelineServer:
                 result = timeline_index(self.config, uids,
                                         session_for=lambda console: self.session(console["id"])[1],
                                         events=max(50, min(TIMELINE_EVENTS,
-                                                           TIMELINE_INDEX_EVENTS // max(1, len(uids)))))
+                                                           TIMELINE_INDEX_EVENTS // max(1, len(uids)))),
+                                        stop=stop)
             elif op == "still":
                 result = self.still(request)
             elif op == "clip":
-                result = self.clip(request)
+                result = self.clip(request, stop)
             elif op == "save":
-                try:
-                    result = self.save(request)
-                finally:
-                    with self.lock:     # made when it was taken on (admit)
-                        self.saving.pop(request_id, None)
+                result = self.save(request, stop)
             else:
                 raise ProtectError("unknown request")
+            # Lanes or a still cut on the way are not an answer. A clip or
+            # a save that has its file by now was not stopped in time: it
+            # is there, and is answered so.
+            if stop.wanted and op in ("index", "still"):
+                raise Stopped()
             self.reply(request_id, ok=True, **result)
+        except Stopped:
+            self.reply_stopped(request_id, stop)
         except NoFootage as error:
             self.reply(request_id, ok=False, noFootage=True, error=str(error))
         except LoginRejected as error:
@@ -4772,12 +4851,27 @@ class TimelineServer:
             self.reply(request_id, ok=False, superseded=True, error="superseded")
         except Busy as error:
             self.reply(request_id, ok=False, busy=True, error=str(error))
-        except Cancelled as error:
-            self.reply(request_id, ok=False, cancelled=True, error=str(error))
         except ProtectError as error:
-            self.reply(request_id, ok=False, error=str(error))
+            if stop.wanted:     # what a cut connection looks like from inside
+                self.reply_stopped(request_id, stop)
+            else:
+                self.reply(request_id, ok=False, error=str(error))
         except Exception:     # one bad answer from a console must not end the server
-            self.reply(request_id, ok=False, error="console sent something unexpected")
+            if stop.wanted:
+                self.reply_stopped(request_id, stop)
+            else:
+                self.reply(request_id, ok=False, error="console sent something unexpected")
+        finally:
+            WORK.stop = None
+            with self.lock:
+                if self.stops.get(request_id) is stop:
+                    del self.stops[request_id]
+
+    def reply_stopped(self, request_id, stop):
+        if stop.why == "superseded":
+            self.reply(request_id, ok=False, superseded=True, error="superseded")
+        else:
+            self.reply(request_id, ok=False, cancelled=True, error="cancelled")
 
     @staticmethod
     def number(request, name):
@@ -4845,8 +4939,9 @@ class TimelineServer:
                 pass
         return {"path": path, "at": at}
 
-    def save(self, request):
+    def save(self, request, stop=None):
         """Keep a stretch of a camera's recording: a file in the videos folder."""
+        stop = stop or Stop()
         start, end, quality = self.number(request, "start"), self.number(request, "end"), self.quality(request)
         if not 1 <= end - start <= SAVED_CLIP_SECONDS:
             raise ProtectError(f"a saved clip is at most {SAVED_CLIP_SECONDS // 60} minutes")
@@ -4860,16 +4955,18 @@ class TimelineServer:
             # A console is asked for one long export at a time; another
             # console's save does not wait for it.
             lock = self.save_locks.setdefault(request["uid"].partition("_")[0], threading.Lock())
-            # Its Stop was made when it was taken on (admit), so that a
-            # cancel finds it at any moment from then.
-            stop = self.saving.setdefault(request.get("id"), Stop())
         try:
             need_ffprobe()
             folder, folder_fd = saved_clips_dir()
             try:
-                with lock:
+                # Waiting for the console's save before this one: a cancel
+                # is heard here too.
+                while not lock.acquire(timeout=0.25):
                     if stop.wanted:
-                        raise Cancelled("cancelled")
+                        raise Stopped()
+                try:
+                    if stop.wanted:
+                        raise Stopped()
                     self.saved_to = folder
                     remove_partial_saves(folder_fd, older_than=SAVED_CLIP_DEADLINE)
                     with self.lock:
@@ -4892,44 +4989,64 @@ class TimelineServer:
                             dir_fd=folder_fd, stop=stop, others=later) or path
                     except ClipTooLarge:
                         raise ProtectError("the clip is too large to save; try a shorter stretch")
-                    except Stopped:
-                        raise Cancelled("cancelled")
+                finally:
+                    lock.release()
             finally:
                 os.close(folder_fd)
         finally:
             with self.lock:
-                self.saving.pop(request.get("id"), None)
                 self.saving_names.discard(path)
         return {"path": path, "start": start, "end": end}
 
-    def fetch(self, session, camera_id, start, end, quality, path, stop=None):
+    def fetch_share(self):
+        """The most bytes one console's clips being fetched may take together.
+
+        All consoles together have TIMELINE_FETCHING_MAX_BYTES; each has
+        its part of that, so that one sending much and slowly uses up its
+        own part and no other's. (Never under TIMELINE_FETCH_SHARE_MIN: a
+        minute of 4K has to fit. With more than a few consoles the parts
+        then add up to more than the whole, which still holds for all.)
+        """
+        return max(TIMELINE_FETCH_SHARE_MIN, TIMELINE_FETCHING_MAX_BYTES // max(1, len(self.config["consoles"])))
+
+    def fetch(self, session, camera_id, start, end, quality, path, stop=None, console_id=None):
         """Export a clip into memory, within what all of them may take.
 
         Clips live in RAM. A console decides how much it sends, and several
         are fetched at once: without a budget for those under way, six of
         them could fill the runtime directory, which the whole session uses.
+        The budget is the whole (all consoles) and the console's own share.
         """
         spent = [0]
+        share = self.fetch_share()
+        full = Busy("too much video is being fetched at once; try again in a moment")
         # Before the console is asked: an export begun only to be dropped
         # at its first bytes costs the console the work all the same.
         with self.lock:
-            if self.fetching + TIMELINE_FETCH_ROOM > TIMELINE_FETCHING_MAX_BYTES:
-                raise Busy("too much video is being fetched at once; try again in a moment")
+            if (self.fetching + TIMELINE_FETCH_ROOM > TIMELINE_FETCHING_MAX_BYTES
+                    or self.fetching_of.get(console_id, 0) + TIMELINE_FETCH_ROOM > share):
+                raise full
 
         def spend(size):
             with self.lock:
-                if self.fetching + size > TIMELINE_FETCHING_MAX_BYTES:
-                    raise Busy("too much video is being fetched at once; try again in a moment")
+                if (self.fetching + size > TIMELINE_FETCHING_MAX_BYTES
+                        or self.fetching_of.get(console_id, 0) + size > share):
+                    raise full
                 self.fetching += size
+                self.fetching_of[console_id] = self.fetching_of.get(console_id, 0) + size
                 spent[0] += size
         try:
-            session.export(camera_id, start, end, quality, path, limit=TIMELINE_CLIP_MAX_BYTES, spend=spend,
-                           stop=stop)
+            session.export(camera_id, start, end, quality, path, limit=min(TIMELINE_CLIP_MAX_BYTES, share),
+                           spend=spend, stop=stop)
         finally:
             with self.lock:
                 self.fetching -= spent[0]
+                self.fetching_of[console_id] = self.fetching_of.get(console_id, 0) - spent[0]
+                if not self.fetching_of[console_id]:
+                    del self.fetching_of[console_id]
 
-    def clip(self, request):
+    def clip(self, request, stop=None):
+        stop = stop or Stop()
         start, end, quality = self.number(request, "start"), self.number(request, "end"), self.quality(request)
         if not 1 <= end - start <= TIMELINE_CLIP_SECONDS + 1:
             raise ProtectError("no such stretch of time")
@@ -4944,26 +5061,34 @@ class TimelineServer:
             entry = self.clip_locks.setdefault(path, [threading.Lock(), 0])
             entry[1] += 1
         try:
-            with entry[0]:
+            # Waiting for another request's export of this very clip: a
+            # cancel is heard here too.
+            while not entry[0].acquire(timeout=0.25):
+                if stop.wanted:
+                    raise Stopped()
+            try:
+                if stop.wanted:
+                    raise Stopped()
                 if os.path.exists(path):
                     os.utime(path)
                 else:
-                    stop, token = Stop(), object()
+                    token = object()
                     with self.lock:
                         if is_serial(serial) and serial < self.serial:
                             raise Superseded()
                         self.running_clips[token] = (serial if is_serial(serial) else None, stop, path, entry,
-                                                     request["uid"], request.get("id"))
+                                                     request["uid"])
                     try:
                         if hasattr(session, "footage"):     # demo mode's gaps
                             session.footage(camera_id, start, end)
                         self.make(os.path.dirname(path))
-                        self.fetch(session, camera_id, start, end, quality, path, stop)
-                    except Stopped:
-                        raise Superseded()
+                        self.fetch(session, camera_id, start, end, quality, path, stop,
+                                   request["uid"].partition("_")[0])
                     finally:
                         with self.lock:
                             del self.running_clips[token]
+            finally:
+                entry[0].release()
         finally:
             with self.lock:
                 entry[1] -= 1
@@ -5042,17 +5167,23 @@ class TimelineServer:
             if pool is None and len(self.pools) < len(TIMELINE_WORKERS) * TIMELINE_CONSOLES:
                 pool = self.pools[(kind, console_id)] = Workers(self.handle, TIMELINE_WORKERS[kind],
                                                                 TIMELINE_WAITING[kind])
-        if kind == "save" and pool is not None:
-            with self.lock:
-                if request.get("id") in self.saving:    # an id in use: not twice
-                    pool = None
-                else:
-                    self.saving[request.get("id")] = Stop()
+        request_id = request.get("id")
+        if not isinstance(request_id, (int, str)) or isinstance(request_id, bool):
+            self.reply(None, ok=False, error="a request needs an id")
+            return
+        # Its Stop from this moment: a cancel finds the request while it
+        # waits, while it is taken off the queue, and while it is worked on.
+        stop = Stop()
+        with self.lock:
+            if request_id in self.stops:    # an id in use: not twice
+                pool = None
+            else:
+                self.stops[request_id] = stop
         if pool is None or not pool.offer(request):
-            if kind == "save" and pool is not None:
-                with self.lock:
-                    self.saving.pop(request.get("id"), None)
-            self.reply(request.get("id"), ok=False, busy=True,
+            with self.lock:
+                if self.stops.get(request_id) is stop:
+                    del self.stops[request_id]
+            self.reply(request_id, ok=False, busy=True,
                        error="too many requests are waiting; try again in a moment")
 
     def held(self, kind):
@@ -5082,24 +5213,33 @@ class TimelineServer:
             pools = [pool for (kind, _), pool in self.pools.items() if kind == "clip"]
         for pool in pools:
             for waiting in pool.withdraw(lambda r: is_serial(r.get("serial")) and r["serial"] < serial):
+                with self.lock:
+                    self.stops.pop(waiting.get("id"), None)
                 self.reply(waiting.get("id"), ok=False, superseded=True, error="superseded")
         if request is None or request.get("op") != "clip" or not is_serial(request.get("serial")):
             return
         wanted = self.clip_asked_for(request)
         queued = {self.clip_asked_for(waiting) for pool in pools for waiting in pool.waiting()}
         with self.lock:
-            stale = [stop for at, stop, path, entry, uid, _ in self.running_clips.values()
+            stale = [stop for at, stop, path, entry, uid in self.running_clips.values()
                      if at is not None and at < request["serial"] and uid == request.get("uid")
                      and path != wanted and path not in queued and entry[1] <= 1]
         for stop in stale:
-            stop.now()
+            stop.now("superseded")
 
     def cancel(self, request):
-        """End what the window no longer wants: {"save": id}, or {"request": id}.
+        """End a request the window no longer wants: {"save": id}, or {"request": id}.
 
-        A save, waiting or under way; or any request by its id, which the
-        window sends for one it has given up waiting for, so that what it
-        no longer counts is not held here either.
+        One waiting is taken out of its queue and answered. One being
+        worked on is stopped: its Stop was made when it was taken on, every
+        connection made for it is cut, and it looks at the Stop between
+        its steps and while it waits for a clip's or a save's lock; it is
+        then answered as cancelled. Not at once in two places: a sign-in
+        under way (its own, or another request's it waits for) is let
+        finish, a minute at the most, and a clip being checked just
+        before it is kept. One that has its file by then is answered as
+        done. The window sends this for a save the user cancels, and for
+        any request it has given up waiting for.
         """
         wanted = request.get("save", request.get("request"))
         if not isinstance(wanted, (int, str)) or isinstance(wanted, bool):
@@ -5109,17 +5249,13 @@ class TimelineServer:
             pools = list(self.pools.values())
         withdrawn = [waiting for pool in pools for waiting in pool.withdraw(lambda r: r.get("id") == wanted)]
         with self.lock:
-            stops = [self.saving.get(wanted)] + [stop for _, stop, _, _, _, request_id in
-                                                 self.running_clips.values() if request_id == wanted]
-            for waiting in withdrawn:
-                if waiting.get("op") == "save":
-                    self.saving.pop(wanted, None)
+            # Withdrawn: it will never be worked on, so its Stop goes here.
+            stop = self.stops.pop(wanted, None) if withdrawn else self.stops.get(wanted)
         for waiting in withdrawn:
             self.reply(waiting.get("id"), ok=False, cancelled=True, error="cancelled")
-        for stop in stops:
-            if stop is not None:
-                stop.now()
-        self.reply(request.get("id"), ok=True)
+        if stop is not None and not withdrawn:
+            stop.now("cancelled")
+        self.reply(request.get("id"), ok=True, found=bool(withdrawn or stop is not None))
 
     def cleanup(self):
         shutil.rmtree(self.folder, ignore_errors=True)
@@ -5141,10 +5277,6 @@ class Busy(ProtectError):
 
 class Superseded(Exception):
     """A clip asked for before the playhead moved again."""
-
-
-class Cancelled(ProtectError):
-    """A save the window asked to end."""
 
 
 def cmd_timeline_serve(args):
@@ -5209,7 +5341,7 @@ PREFS_PATH = os.path.join(CONFIG_DIR, "cameras.json")
 def load_prefs():
     try:
         with open(PREFS_PATH) as handle:
-            prefs = json.load(handle)
+            prefs = load_json(handle)
     except (OSError, ValueError):
         prefs = {}
     return {"hideOffline": bool(prefs.get("hideOffline", False)),
@@ -5436,7 +5568,7 @@ def merge_cameras(cameras, previous=()):
 def previous_state():
     try:
         with open(STATE_PATH) as handle:
-            state = json.load(handle)
+            state = load_json(handle)
     except (OSError, ValueError):
         return {}
     return state if isinstance(state, dict) else {}
@@ -5573,7 +5705,7 @@ def snapshot_path(uid):
 def load_index():
     try:
         with open(SNAP_INDEX) as handle:
-            return json.load(handle)
+            return load_json(handle)
     except (OSError, ValueError):
         return {}
 
@@ -6769,6 +6901,26 @@ def open_wall(args, timeline):
     tiles = [resolved.get(camera["uid"]) or dict(camera, error="the console was too slow to answer")
              for camera in cameras]
 
+    # The window connects to these addresses without asking again, for a
+    # while after `vouchedAt`. That is this helper's own word, given last
+    # of all: the addresses were made over some time (a console may have
+    # been slow to answer), and the relay stays up only a minute after it
+    # was last looked to. So the relay is looked to once more here, and
+    # every address must be on it; otherwise nothing is vouched for (0),
+    # and the window asks for each address before it connects.
+    vouched = 0
+    addresses = [tile[key] for tile in tiles for key in ("grid", "focus")
+                 if isinstance(tile.get(key), str) and tile[key].startswith("rtsp://")]
+    if addresses:
+        try:
+            with RELAY_START_LOCK, relay_guard():
+                relay = _ensure_relay()
+            if all(address.startswith(f"rtsp://127.0.0.1:{relay['port']}/{relay['token']}/")
+                   for address in addresses):
+                vouched = time.time()
+        except (ProtectError, OSError, KeyError):
+            pass
+
     # The URLs embed per-camera access tokens: keep the file private.
     wall_config = TIMELINE_CONFIG if timeline else WALL_CONFIG
     write_json(wall_config, {
@@ -6785,6 +6937,7 @@ def open_wall(args, timeline):
         # The timeline: recordings beside live, and where to start.
         "timeline": timeline,
         "at": at,
+        "vouchedAt": vouched,
         "playbackQuality": getattr(args, "playback_quality", "low"),
         "consoles": {c["id"]: c["name"] for c in config["consoles"]},
     })
