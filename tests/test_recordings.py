@@ -493,13 +493,177 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         self.assertEqual(FakeConsole.logins, 2)
         self.assertNotIn("nvr", h.load_rejected())
 
+    def test_one_console_cannot_use_up_the_others_share_of_what_is_fetched(self):
+        second = dict(self.console, id="barn", name="Barn")
+        server, out = self.timeline_server()
+        server.config = {"consoles": [self.console, second]}
+        server.refresh_config = lambda: None
+        gate = threading.Event()
+
+        class Greedy:
+            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
+                       dir_fd=None, stop=None, others=None):
+                spend(70)
+                gate.wait(5)
+                h.write_atomic(path, MP4)
+
+        server.session = lambda console_id: (self.console, Greedy())
+        start = (time.time() - 7200) // 60 * 60
+
+        def clip(n, uid):
+            return {"id": n, "op": "clip", "uid": uid, "start": start + 60 * n, "end": start + 60 * n + 60,
+                    "quality": "low"}
+        with mock.patch.object(h, "TIMELINE_FETCHING_MAX_BYTES", 300), \
+                mock.patch.object(h, "TIMELINE_FETCH_SHARE_MIN", 100), mock.patch.object(h, "TIMELINE_FETCH_ROOM", 10):
+            self.assertEqual(server.fetch_share(), 150)
+            threads = [threading.Thread(target=server.handle, args=(clip(n, f"nvr_{CAMERA}"),)) for n in range(3)]
+            for thread in threads:
+                thread.start()
+            time.sleep(0.3)
+            # Two of the first console's fit its share; its third does not...
+            self.assertEqual(server.fetching_of, {"nvr": 140})
+            self.assertTrue(self.replies(out)[[n for n in self.replies(out)][0]]["busy"])
+            # ...and the other console's clip is fetched all the same.
+            other = threading.Thread(target=server.handle, args=(clip(7, f"barn_{CAMERA}"),))
+            other.start()
+            time.sleep(0.3)
+            self.assertEqual(server.fetching_of, {"nvr": 140, "barn": 70})
+            gate.set()
+            for thread in threads + [other]:
+                thread.join()
+        self.assertTrue(self.replies(out)[7]["ok"])
+        self.assertEqual((server.fetching, server.fetching_of), (0, {}))
+
+    def test_a_cancel_reaches_a_request_wherever_it_is(self):
+        server, out = self.timeline_server()
+        begun = threading.Event()
+
+        class Slow:
+            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
+                       dir_fd=None, stop=None, others=None):
+                begun.set()
+                for _ in range(500):
+                    if stop.wanted:
+                        raise h.Stopped()
+                    time.sleep(0.01)
+                h.write_atomic(path, MP4)
+
+            def still(self, camera_id, at, quality):
+                begun.set()
+                for _ in range(500):
+                    if h.WORK.stop.wanted:      # as a cut connection would end it
+                        raise h.ProtectError("the console stopped answering partway")
+                    time.sleep(0.01)
+                return JPEG
+
+        server.session = lambda console_id: (self.console, Slow())
+        start = (time.time() - 7200) // 60 * 60
+        clip = {"op": "clip", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 60, "quality": "low"}
+        # Two requests for one minute: the second waits on the first's
+        # export. Both are cancelled; neither export runs to its end, and
+        # the second does not begin one of its own.
+        threads = []
+        for n in (1, 2):
+            server.stops[n] = h.Stop()      # as admit makes them
+            threads.append(threading.Thread(target=server.handle, args=(dict(clip, id=n),)))
+            threads[-1].start()
+            self.assertTrue(begun.wait(5))
+        time.sleep(0.1)
+        server.cancel({"id": "c2", "op": "cancel", "request": 2})
+        server.cancel({"id": "c1", "op": "cancel", "request": 1})
+        for thread in threads:
+            thread.join(5)
+        replies = self.replies(out)
+        self.assertTrue(replies[1]["cancelled"] and replies[2]["cancelled"])
+        self.assertTrue(replies["c1"]["found"] and replies["c2"]["found"])
+        self.assertFalse(os.path.exists(h.timeline_clip_path(server.folder, clip["uid"], start, start + 60, "low")))
+        # A still under way is ended too, and answered as cancelled.
+        begun.clear()
+        server.stops[3] = h.Stop()
+        thread = threading.Thread(target=server.handle, args=({"id": 3, "op": "still", "uid": f"nvr_{CAMERA}",
+                                                                "at": start, "quality": "low", "slot": "grid"},))
+        thread.start()
+        self.assertTrue(begun.wait(5))
+        server.cancel({"id": "c3", "op": "cancel", "request": 3})
+        thread.join(5)
+        self.assertTrue(self.replies(out)[3]["cancelled"])
+        # One that is not there (answered already) is said so.
+        server.cancel({"id": "c4", "op": "cancel", "request": 99})
+        self.assertFalse(self.replies(out)["c4"]["found"])
+        self.assertEqual((server.stops, server.running_clips, server.clip_locks), ({}, {}, {}))
+
+    def test_a_stop_cuts_every_connection_of_its_request(self):
+        stop = h.Stop()
+        conns = [mock.Mock() for _ in range(3)]
+        for conn in conns[:2]:
+            stop.watch(conn)
+        stop.now("superseded")
+        stop.now("cancelled")       # the first reason stays
+        stop.watch(conns[2])        # one made after: cut at once
+        self.assertEqual([conn.cut.call_count for conn in conns], [2, 2, 1])
+        self.assertEqual(stop.why, "superseded")
+        # The thread's Stop is used by the requests it makes on the way,
+        # but never by a sign-in.
+        h.WORK.stop = stop
+        try:
+            with self.assertRaises(h.Stopped):
+                h.ProtectSession(self.console, self.config).thumbnail("ev1")
+        finally:
+            h.WORK.stop = None
+        self.assertEqual(FakeConsole.logins, 1)
+        self.assertNotIn(("GET", "/proxy/protect/api/events/ev1/thumbnail"), FakeConsole.log)
+
+    def test_one_time_for_an_export_whatever_happens_on_the_way(self):
+        # A saved session turned down: signed in anew and tried again
+        # with what is left of the time, not the whole of it again.
+        session = h.ProtectSession(self.console, self.config)
+        clock, given = [1000.0], []
+
+        def send(method, path, **kwargs):
+            given.append((path.rsplit("/", 1)[-1], kwargs.get("deadline")))
+            clock[0] += 100
+            if path.endswith("/login"):
+                return mock.Mock(), mock.Mock(status=200, headers=mock.Mock(
+                    get_all=lambda name: [f"TOKEN={jwt(time.time() + 7200)}"], get=lambda name: ""),
+                    read1=lambda n: b"", length=0)
+            return mock.Mock(), mock.Mock(status=401 if len(given) == 1 else 200)
+        session.session = {"token": "old", "expires": time.time() + 7200}
+        with mock.patch.object(session, "_send", send), mock.patch.object(h.time, "monotonic", lambda: clock[0]):
+            session.open("/video/export", deadline=300)
+        self.assertEqual(given, [("export", 300.0), ("login", 60.0), ("export", 100.0)])
+
+    def test_the_lanes_are_answered_within_a_time(self):
+        calls = []
+
+        class Slow:
+            def recording_modes(self):
+                return {}
+
+            def events(self, camera_id, since, until, motion=False, limit=100):
+                calls.append(camera_id)
+                time.sleep(0.3)
+                return []
+        uids = [f"nvr_cam{n}" for n in range(12)]
+        started = time.monotonic()
+        index = h.timeline_index(self.config, uids, session_for=lambda console: Slow(), seconds=0.4)["cameras"]
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(len(index), 12)
+        self.assertLess(len(calls), 12)
+        self.assertIn("too slow", next(v["error"] for v in index.values() if v.get("error")))
+
+    def test_the_helpers_own_files_are_read_within_a_size(self):
+        with mock.patch.object(h, "OWN_FILE_MAX", 20):
+            self.assertEqual(h.load_json(io.StringIO('{"a": 1}')), {"a": 1})
+            with self.assertRaises(ValueError):
+                h.load_json(io.StringIO('{"a": "' + "x" * 50 + '"}'))
+
     def test_a_save_that_ends_early_or_loses_its_console_leaves_nothing_behind(self):
         server, out = self.timeline_server()
         start = time.time() - 3600
         bad = {"op": "save", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 99999, "quality": "low"}
         server.serve([json.dumps(dict(bad, id=1)), json.dumps(dict(bad, id=2, quality="nonsense"))], wait=True)
         self.assertFalse(self.replies(out)[1]["ok"] or self.replies(out)[2]["ok"])
-        self.assertEqual(server.saving, {})
+        self.assertEqual(server.stops, {})
         # A console removed while its requests wait: they are answered.
         server, out = self.timeline_server()
         go = threading.Event()
@@ -511,7 +675,7 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
             server.refresh_config()
             go.set()
         self.assertIn("no longer set up", self.replies(out)["b"]["error"])
-        self.assertNotIn("b", server.saving)
+        self.assertNotIn("b", server.stops)
         self.assertEqual(server.pools, {})
 
     def test_a_failed_sign_in_is_held_back_when_nothing_can_be_written(self):
@@ -911,7 +1075,9 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         # Marked as worth asking again: the window does, in a moment.
         self.assertTrue(all(r.get("busy") for r in replies.values() if not r["ok"]))
         self.assertEqual(server.fetching, 0)
-        self.assertEqual(taken, [h.TIMELINE_CLIP_MAX_BYTES] * 4)
+        # One clip may take a console's whole share of the budget, no more.
+        self.assertEqual(taken, [h.TIMELINE_FETCH_SHARE_MIN] * 4)
+        self.assertEqual(server.fetching_of, {})
         # With no room left, the console is not even asked.
         server.fetching = 190
         with mock.patch.object(h, "TIMELINE_FETCHING_MAX_BYTES", 200), \
@@ -1605,7 +1771,7 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         self.assertTrue(replies["a"]["cancelled"] and replies["b"]["cancelled"])
         self.assertTrue(replies["c1"]["ok"] and replies["c2"]["ok"])
         self.assertEqual(os.listdir(folder), [])
-        self.assertEqual((server.saving, server.saving_names), ({}, set()))
+        self.assertEqual((server.stops, server.saving_names), ({}, set()))
         shutil.rmtree(folder, ignore_errors=True)
 
     def test_an_overlong_request_line_is_never_held_whole(self):

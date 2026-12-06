@@ -23,14 +23,20 @@ came out of the two.
   length: five times it, two minutes at least and a quarter of an hour at
   most, where it had the quarter of an hour whatever it was. (A save
   keeps six times its length, between a quarter of an hour and an hour.)
+  That time is for the whole of it: a sign-in on the way and a second
+  try are given what is left, not the whole again.
   A save can be cancelled from the timeline (click "Saving…"), and one
   console's save no longer waits for another's.
 - **One slow console no longer holds up the others:** timeline requests,
   snapshot rounds and the wall's start-up each run console by console,
   and a console's cameras are only begun within a time. The timeline
   asks for its lanes per console and not again while the last answer is
-  awaited; a request the helper has not answered in its time is given up
-  on, and withdrawn from the helper.
+  awaited, and the lanes are answered within a time whatever the console
+  does. A request the helper has not answered in its time is given up on
+  and cancelled there: taken out of its queue, or stopped wherever its
+  work is (waiting for a lock, connecting, or reading from the console).
+  Clips being fetched have a budget per console within the whole, so one
+  console sending much and slowly uses up its own part only.
 - **Pictures cannot be made to cost gigabytes.** A narrow picture (say
   32 x 4000) passed the size check and was then scaled up to the tile's
   width in the shell, keeping its shape: hundreds of megabytes from a few
@@ -75,8 +81,9 @@ came out of the two.
   remembered, and an open timeline sent the password again each minute.
   The failure is kept by the process and, if the runtime directory is
   full, on disk instead.
-- **The panel reads no file whole.** The helper's state files are read
-  only up to a limit (their size is asked first), within five seconds;
+- **The panel reads no file whole,** nor does the helper its own. The
+  helper's state files are read by the panel only up to a limit (their
+  size is asked first), within five seconds;
   what a command prints for the panel has an end (4 MiB), and so has each
   answer to the timeline (2 MiB).
 - **Every tool the helper runs for its result** (ImageMagick, ffmpeg,
@@ -89,9 +96,10 @@ came out of the two.
   The pop-out players are mpv windows of their own and are not stopped.
 - **A player is not left knocking on a relay that is gone,** whose port
   another user could then listen on: the pop-out player is ended within
-  a few seconds of its relay stopping, and the wall and timeline ask the
-  helper before they reconnect to an address they were given earlier,
-  after a failure and after the session was locked.
+  a few seconds of its relay stopping, and the wall and timeline connect
+  to an address only within half a minute of the helper having seen to
+  the relay behind it; later than that (after a failure, after the
+  session was locked, for a tile made later) they ask the helper first.
 - **New consoles get an id that says nothing** (ids are in command
   lines), and the panel's setup sends the console's address and
   certificate fingerprint on stdin. The buttons of at most eight
