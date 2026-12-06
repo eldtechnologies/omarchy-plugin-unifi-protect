@@ -27,8 +27,19 @@ from unittest import mock
 import helpers
 from helpers import helper as h
 
-JPEG = b"\xff\xd8" + b"thumb" + b"\xff\xd9"
-MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4000
+# A JPEG that says its size (640 x 360), as a camera's does.
+JPEG = (b"\xff\xd8\xff\xc0\x00\x11\x08" + (360).to_bytes(2, "big") + (640).to_bytes(2, "big")
+        + b"\x03" + bytes(9) + b"\xff\xda\x00\x08\x03" + bytes(5) + b"thumb\xff\xd9")
+def box(kind, body):
+    return (8 + len(body)).to_bytes(4, "big") + kind + body
+
+
+# The shape a console's export has: ftyp, the frames, the movie's index.
+MP4 = box(b"ftyp", b"mp42" + b"\x00" * 12) + box(b"mdat", b"\x00" * 4000) + box(b"moov", b"\x00" * 64)
+# What a ZIP archive ends with; here an empty one.
+ZIP_END = b"PK\x05\x06" + bytes(18)
+# Begins like an MP4, and is an archive: what mpv would open as one.
+ARCHIVE = box(b"ftyp", b"mp42" + b"\x00" * 1012) + ZIP_END
 CAMERA = "cam1"
 
 
@@ -44,6 +55,9 @@ class FakeConsole(http.server.BaseHTTPRequestHandler):
     valid = set()       # session tokens the console accepts
     no_role = set()     # tokens of an account that may not see Protect
     password = "right"
+    login_status = None     # answer every sign-in with this status
+    no_cookie = False       # sign in, but send no session cookie
+    refuse_sessions = False     # turn down every session, the ones just given too
 
     def log_message(self, *args):
         pass
@@ -65,6 +79,10 @@ class FakeConsole(http.server.BaseHTTPRequestHandler):
         if self.path != "/api/auth/login":
             return self.reply(404)
         FakeConsole.logins += 1
+        if FakeConsole.login_status:
+            return self.reply(FakeConsole.login_status, b"{}")
+        if FakeConsole.no_cookie:
+            return self.reply(200, b"{}")
         if body.get("username") not in ("viewer", "norole") or body.get("password") != FakeConsole.password:
             return self.reply(401, b'{"code":"AUTHENTICATION_FAILED"}')
         token = jwt(time.time() + 7200) + str(FakeConsole.logins)
@@ -99,7 +117,7 @@ class FakeConsole(http.server.BaseHTTPRequestHandler):
         token = (self.headers.get("Cookie") or "").removeprefix("TOKEN=")
         if token in FakeConsole.no_role:
             return self.reply(403)
-        if token not in FakeConsole.valid:
+        if token not in FakeConsole.valid or FakeConsole.refuse_sessions:
             return self.reply(401)
         if url.path == "/proxy/protect/api/events":
             self.server.last_query = query
@@ -138,6 +156,8 @@ class FakeConsole(http.server.BaseHTTPRequestHandler):
                 return self.reply(404)
             if query.get("camera") == ["empty"]:
                 return self.reply(200, b'{"error":"no recording"}')
+            if query.get("camera") == ["archive"]:
+                return self.reply(200, ARCHIVE)
             return self.reply(200, MP4, [("Content-Type", "video/mp4")])
         self.reply(404)
 
@@ -172,6 +192,13 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         FakeConsole.valid.clear()
         FakeConsole.no_role.clear()
         FakeConsole.password = "right"
+        FakeConsole.login_status, FakeConsole.no_cookie, FakeConsole.refuse_sessions = None, False, False
+        # The fake clips here are MP4 in shape only: FFmpeg's word on them
+        # is stood in for, except where a test is about it.
+        for stand_in in (mock.patch.object(h, "opens_as_movie", return_value=True),
+                         mock.patch.object(h, "need_ffprobe")):      # a test machine may have no ffmpeg
+            stand_in.start()
+            self.addCleanup(stand_in.stop)
         for path in (h.SESSIONS_PATH, h.REJECTED_PATH, h.CONFIG_PATH):
             if os.path.exists(path):
                 os.remove(path)
@@ -233,6 +260,297 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
             with self.assertRaises(h.ProtectError):
                 session.thumbnail("ev1")
         self.assertEqual(FakeConsole.logins, 1)
+
+    def test_a_sign_in_that_gave_no_session_is_not_tried_again(self):
+        # Whatever the reason, not only a wrong password: the stored
+        # password is not sent again by this or any other helper.
+        cases = (("login_status", 500, False), ("login_status", 499, True), ("login_status", 404, False),
+                 ("no_cookie", True, False), ("refuse_sessions", True, False))
+        for name, value, until_login in cases:
+            self.setUp()
+            setattr(FakeConsole, name, value)
+            for _ in range(3):      # each as a new helper process would
+                with self.assertRaises(h.ProtectError):
+                    h.ProtectSession(self.console, self.config).thumbnail("ev1")
+            self.assertEqual(FakeConsole.logins, 1, (name, value))
+            # Client errors wait for `login`; the rest for a while.
+            self.assertEqual("nvr" in h.load_rejected(), until_login, (name, value))
+            if not until_login:
+                self.assertIn("failed", h.load_sessions()["nvr"])
+        # The console away: remembered too, for a shorter while.
+        self.setUp()
+        away = dict(self.console, host="127.0.0.1:9")
+        for _ in range(2):
+            with self.assertRaises(h.ProtectError):
+                h.ProtectSession(away, {"consoles": [away], "timeoutSec": 1}).thumbnail("ev1")
+        self.assertEqual(h.load_sessions()["nvr"]["wait"], h.LOGIN_UNANSWERED_WAIT)
+        self.assertEqual(FakeConsole.logins, 0)
+
+    def test_a_clip_must_be_a_movie_and_nothing_else(self):
+        # A console's file is handed to a player, and players decide for
+        # themselves what a file is: mpv opens one it does not know as a
+        # movie as an archive, and plays what a playlist inside names.
+        def shaped(data):
+            return h.is_mp4(io.BytesIO(data), len(data))
+        self.assertTrue(shaped(MP4))
+        self.assertFalse(shaped(ARCHIVE))                                   # no movie in it
+        self.assertFalse(shaped(MP4 + ZIP_END))                             # something after the movie
+        self.assertFalse(shaped(MP4 + box(b"free", ZIP_END)))               # an archive in a box at the end
+        self.assertFalse(shaped(MP4 + box(b"free", b"PK\x05\x06" + bytes(16) + b"\x02\x00hi")))  # with a comment
+        self.assertFalse(shaped(MP4[:-10]))                                 # cut short
+        self.assertFalse(shaped(box(b"ftyp", b"mp42" + bytes(12)) + box(b"mdat", bytes(2000))))    # no moov
+        self.assertFalse(shaped(box(b"mdat", bytes(2000)) + box(b"moov", bytes(64))))              # no ftyp first
+        self.assertFalse(shaped(box(b"ftyp", bytes(16)) + box(b"mo\x00v", bytes(2000))))
+        long = box(b"ftyp", b"mp42" + bytes(12)) + b"\x00\x00\x00\x01mdat" + (2016).to_bytes(8, "big") \
+            + bytes(2000) + box(b"moov", bytes(64))
+        self.assertTrue(shaped(long))                                       # a 64-bit length
+        # Through an export: refused, and nothing is left behind.
+        path = os.path.join(h.CLIPS_DIR, "x.mp4")
+        os.makedirs(h.CLIPS_DIR, exist_ok=True)
+        with self.assertRaises(h.NoFootage):
+            h.ProtectSession(self.console, self.config).export("archive", 0, 10, "low", path)
+        self.assertEqual(os.listdir(h.CLIPS_DIR), [])
+        # And mpv is told to read a clip as a movie, by FFmpeg, or not at all.
+        self.assertIn("--demuxer=lavf", h.mpv_clip_command("mpv"))
+
+    def test_pictures_and_clips_leave_room_in_the_runtime_folder(self):
+        # The runtime folder is memory the whole session shares. Asked of
+        # the filesystem at each write: it holds across helper processes.
+        def filesystem(free):
+            return mock.Mock(f_blocks=1000, f_frsize=1024 * 1024, f_bavail=free)
+        path = os.path.join(h.CLIPS_DIR, "x.mp4")
+        os.makedirs(h.CLIPS_DIR, exist_ok=True)
+        with mock.patch.object(h.os, "statvfs", return_value=filesystem(100)):
+            with self.assertRaisesRegex(h.ProtectError, "nearly full"):
+                h.write_atomic(os.path.join(h.CLIPS_DIR, "p.jpg"), JPEG, cache=True)
+            with self.assertRaisesRegex(h.ProtectError, "nearly full"):
+                h.ProtectSession(self.console, self.config).export(CAMERA, 0, 10, "low", path)
+            self.assertEqual(os.listdir(h.CLIPS_DIR), [])
+            # State is not a picture: it is still written (Clear, a session).
+            h.write_atomic(os.path.join(h.CLIPS_DIR, "state"), b"{}")
+        os.remove(os.path.join(h.CLIPS_DIR, "state"))
+        with mock.patch.object(h.os, "statvfs", return_value=filesystem(200)):
+            h.ProtectSession(self.console, self.config).export(CAMERA, 0, 10, "low", path)
+        self.assertEqual(os.listdir(h.CLIPS_DIR), ["x.mp4"])
+        # An eighth of the filesystem, between a floor and a ceiling.
+        with mock.patch.object(h.os, "statvfs", return_value=mock.Mock(f_blocks=100, f_frsize=1024 * 1024,
+                                                                       f_bavail=63)):
+            with self.assertRaises(h.ProtectError):
+                h.runtime_room(1)
+
+    def test_room_for_a_clip_is_made_before_it_is_fetched(self):
+        os.makedirs(h.CLIPS_DIR, exist_ok=True)
+        for n in range(3):
+            with open(os.path.join(h.CLIPS_DIR, f"old{n}.mp4"), "wb") as handle:
+                handle.write(b"x" * 100)
+            os.utime(os.path.join(h.CLIPS_DIR, f"old{n}.mp4"), (1000 + n, 1000 + n))
+        seen = []
+        real = h.ProtectSession.export
+
+        def export(self, *args, **kwargs):
+            seen.append(sorted(os.listdir(h.CLIPS_DIR)))
+            return real(self, *args, **kwargs)
+        start = time.time() - 60
+        with mock.patch.object(h, "CLIPS_MAX_BYTES", 350), mock.patch.object(h, "CLIP_MAX_BYTES", 200), \
+                mock.patch.object(h.ProtectSession, "export", export):
+            with self.assertRaises(h.ClipTooLarge):
+                h.fetch_clip(self.config, f"nvr_{CAMERA}", start, start + 12, "low")
+        # What was kept and the one arriving fit the cap together: the
+        # oldest went before the console was asked, not after.
+        self.assertEqual(seen, [["old2.mp4"]])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+    def test_a_clip_that_leaves_the_plugin_must_open_as_a_movie(self):
+        # MP4 in shape is not yet a movie a player reads: a file can be
+        # boxes from end to end and an archive or disc image as well.
+        mock.patch.stopall()    # FFmpeg's own word, here
+        folder = tempfile.mkdtemp()
+        real = os.path.join(folder, "real.mp4")
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=d=1:s=160x120:r=5",
+                        "-pix_fmt", "yuv420p", real], check=True)
+        try:
+            with open(real, "rb") as handle:
+                self.assertTrue(h.is_mp4(handle, os.path.getsize(real)))
+                self.assertTrue(h.opens_as_movie(handle))
+            shaped = io.BytesIO(MP4)
+            self.assertTrue(h.is_mp4(shaped, len(MP4)))
+            with open(os.path.join(folder, "shaped.mp4"), "w+b") as handle:
+                handle.write(MP4)
+                handle.flush()
+                self.assertFalse(h.opens_as_movie(handle))
+            # A save of such a file is refused, and nothing is left.
+            server, out = self.timeline_server()
+            start = time.time() - 3600
+            saved = tempfile.mkdtemp()
+            with mock.patch.object(h, "saved_clips_dir", lambda: (saved, os.open(saved, os.O_RDONLY))):
+                server.handle({"id": 1, "op": "save", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 5,
+                               "quality": "low"})
+            self.assertIn("not a movie", self.replies(out)[1]["error"])
+            self.assertEqual(os.listdir(saved), [])
+            shutil.rmtree(saved, ignore_errors=True)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def test_saving_says_at_once_when_it_cannot_check_the_clip(self):
+        # Not after the console has sent an hour of video.
+        mock.patch.stopall()
+        server, out = self.timeline_server()
+        start = time.time() - 3600
+        with mock.patch.object(h.shutil, "which", return_value=None):
+            server.handle({"id": 1, "op": "save", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 5,
+                           "quality": "low"})
+        self.assertIn("ffprobe", self.replies(out)[1]["error"])
+        self.assertNotIn(("GET", "/proxy/protect/api/video/export"), FakeConsole.log)
+
+    def test_a_saved_clip_never_replaces_a_file(self):
+        # The name was free when it was chosen; by the end of the export
+        # another window's save has it. The next name is taken.
+        folder = tempfile.mkdtemp()
+        fd = os.open(folder, os.O_RDONLY)
+        names = h.saved_clip_names("Door", 0)
+        try:
+            with h.NewFile(os.path.join(folder, names[0]), fd, names[1:]) as new:
+                new.file.write(b"mine")
+                for name in names[:2]:
+                    with open(os.path.join(folder, name), "w") as other:
+                        other.write("theirs")
+                new.publish()
+                self.assertEqual(new.name, names[2])
+            for name in names[:2]:
+                with open(os.path.join(folder, name)) as other:
+                    self.assertEqual(other.read(), "theirs")
+            with open(os.path.join(folder, names[2])) as mine:
+                self.assertEqual(mine.read(), "mine")
+            self.assertEqual(sorted(os.listdir(folder)), sorted(names[:3]))
+        finally:
+            os.close(fd)
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def test_a_refused_walk_leaves_nothing_it_made(self):
+        base = os.path.realpath(tempfile.mkdtemp())
+        try:
+            real_fstat, seen = os.fstat, []
+
+            def loose_at_the_end(fd):
+                info = real_fstat(fd)
+                seen.append(fd)
+                # The third folder made turns out writable by others.
+                if len(seen) > 1 and os.path.basename(os.readlink(f"/proc/self/fd/{fd}")) == "c":
+                    return mock.Mock(st_uid=info.st_uid, st_mode=info.st_mode | 0o002)
+                return info
+            with mock.patch.object(h.os, "fstat", loose_at_the_end):
+                with self.assertRaisesRegex(h.ProtectError, "others may write there"):
+                    h.open_private_folder(os.path.join(base, "a", "b", "c"))
+            self.assertEqual(os.listdir(base), [])
+            # And one that exists is never removed.
+            os.makedirs(os.path.join(base, "a"))
+            with mock.patch.object(h.os, "fstat", loose_at_the_end):
+                with self.assertRaises(h.ProtectError):
+                    h.open_private_folder(os.path.join(base, "a", "b", "c"))
+            self.assertEqual(os.listdir(base), ["a"])
+            self.assertEqual(os.listdir(os.path.join(base, "a")), [])
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_a_stop_reaches_an_export_before_its_first_byte(self):
+        stop = h.Stop()
+        stop.now()
+        with self.assertRaises(h.Stopped):
+            h.ProtectSession(self.console, self.config).export(CAMERA, 0, 10, "low",
+                                                               os.path.join(h.CLIPS_DIR, "s.mp4"), stop=stop)
+        self.assertNotIn(("GET", "/proxy/protect/api/video/export"), FakeConsole.log)
+        # And a deadline that passes before there is a socket is not lost.
+        conn = h.PinnedHTTPSConnection("127.0.0.1", self.server.server_port, self.pin, 5, deadline=60)
+        conn.cut()
+        with self.assertRaises(TimeoutError):
+            conn.connect()
+        conn.finish()
+
+    def test_a_failure_kept_on_disk_for_a_while_is_only_that(self):
+        # Once its while is over it is as if it were not there: the saved
+        # session is used, and a hold beside the sessions still counts.
+        h.recordings_for(self.config, f"nvr_{CAMERA}")
+        self.assertEqual(FakeConsole.logins, 1)
+        with h.sessions_lock():
+            h.set_rejected("nvr", {"user": "viewer", "error": "x", "until": time.time() - 5})
+        h.recordings_for(self.config, f"nvr_{CAMERA}")
+        self.assertEqual(FakeConsole.logins, 1)             # the saved session, not a new sign-in
+        sessions = h.load_sessions()
+        sessions["nvr"] = {"failed": time.time(), "error": "limited", "wait": 600}
+        h.write_json(h.SESSIONS_PATH, sessions)
+        with self.assertRaisesRegex(h.ProtectError, "limited"):
+            h.ProtectSession(self.console, self.config).thumbnail("ev1")
+        self.assertEqual(FakeConsole.logins, 1)
+        # In force, it holds; a sign-in that works clears it.
+        os.remove(h.SESSIONS_PATH)
+        with h.sessions_lock():
+            h.set_rejected("nvr", {"user": "viewer", "error": "held", "until": time.time() + 50})
+        with self.assertRaisesRegex(h.ProtectError, "held"):
+            h.ProtectSession(self.console, self.config).thumbnail("ev1")
+        with h.sessions_lock():
+            h.set_rejected("nvr", {"user": "viewer", "error": "x", "until": time.time() - 5})
+        h.ProtectSession(self.console, self.config).thumbnail("ev1")
+        self.assertEqual(FakeConsole.logins, 2)
+        self.assertNotIn("nvr", h.load_rejected())
+
+    def test_a_save_that_ends_early_or_loses_its_console_leaves_nothing_behind(self):
+        server, out = self.timeline_server()
+        start = time.time() - 3600
+        bad = {"op": "save", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 99999, "quality": "low"}
+        server.serve([json.dumps(dict(bad, id=1)), json.dumps(dict(bad, id=2, quality="nonsense"))], wait=True)
+        self.assertFalse(self.replies(out)[1]["ok"] or self.replies(out)[2]["ok"])
+        self.assertEqual(server.saving, {})
+        # A console removed while its requests wait: they are answered.
+        server, out = self.timeline_server()
+        go = threading.Event()
+        server.handle = lambda request: go.wait(5)
+        with mock.patch.dict(h.TIMELINE_WORKERS, {"save": 1}):
+            server.admit(dict(bad, id="a"))
+            server.admit(dict(bad, id="b"))
+            os.remove(h.CONFIG_PATH)
+            server.refresh_config()
+            go.set()
+        self.assertIn("no longer set up", self.replies(out)["b"]["error"])
+        self.assertNotIn("b", server.saving)
+        self.assertEqual(server.pools, {})
+
+    def test_a_failed_sign_in_is_held_back_when_nothing_can_be_written(self):
+        # The runtime directory full: the failure is kept on disk instead,
+        # and in the process, so the password still is not sent again.
+        FakeConsole.login_status = 500
+        real = h.write_json
+
+        def full(path, value):
+            if path == h.SESSIONS_PATH:
+                raise OSError(28, "No space left on device", path)
+            return real(path, value)
+        with mock.patch.object(h, "write_json", full):
+            for _ in range(3):
+                with self.assertRaises(h.ProtectError):
+                    h.ProtectSession(self.console, self.config).thumbnail("ev1")
+            self.assertEqual(FakeConsole.logins, 1)
+            self.assertIn("until", h.load_rejected()["nvr"])
+            # A long-lived timeline keeps its failed session for the wait.
+            server, out = self.timeline_server()
+            with mock.patch.object(h, "set_rejected", side_effect=OSError(28, "full")), \
+                    mock.patch.object(h, "load_rejected", return_value={}):
+                first = server.session("nvr")[1]
+                with self.assertRaises(h.ProtectError):
+                    first.thumbnail("ev1")
+                server.sessions["nvr"] = (first, time.monotonic() - 120)   # made two minutes ago
+                self.assertIs(server.session("nvr")[1], first)
+        self.assertEqual(FakeConsole.logins, 2)
+
+    def test_an_export_has_time_in_step_with_its_length(self):
+        self.assertEqual(h.clip_deadline(60), 300)
+        self.assertEqual(h.clip_deadline(5), 120)
+        self.assertEqual(h.clip_deadline(3600), h.CLIP_DEADLINE)
+
+    def test_an_answer_too_long_for_the_window_is_not_sent(self):
+        server, out = self.timeline_server()
+        with mock.patch.object(h, "TIMELINE_REPLY", 200):
+            server.reply(1, ok=True, cameras={"x": "y" * 500})
+        self.assertEqual(self.replies(out)[1], {"ok": False, "error": "the answer was too long", "id": 1})
 
     def test_logout_ends_the_session_on_the_console(self):
         h.recordings_for(self.config, f"nvr_{CAMERA}")
@@ -304,6 +622,52 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
         self.assertNotEqual(os.stat(target).st_ino, os.stat(other).st_ino)
         os.remove(h.CONFIG_PATH)
+
+    def test_an_output_named_by_the_user_follows_the_rules_for_saved_clips(self):
+        # --output is a destination like any other: a folder others can
+        # write in is refused, and the path told is the file written.
+        start = time.time() - 60
+        h.save_config(self.config)
+        base = os.path.realpath(tempfile.mkdtemp())
+        shared = os.path.join(base, "shared")
+        os.mkdir(shared)
+        os.chmod(shared, 0o777)
+        args = argparse.Namespace(camera=f"nvr_{CAMERA}", start=start, end=start + 12, quality="low",
+                                  output=os.path.join(shared, "door.mp4"), play=False, title=None, sound="on",
+                                  json=False)
+        try:
+            with self.assertRaisesRegex(h.ProtectError, "others may write there"):
+                h.cmd_clip(args)
+            self.assertEqual(os.listdir(shared), [])
+            # Under a folder where others may rename things: refused too,
+            # and the folder asked for is not made first.
+            args.output = os.path.join(shared, "mine", "door.mp4")
+            with self.assertRaisesRegex(h.ProtectError, "others may rename things in " + re.escape(shared)):
+                h.cmd_clip(args)
+            self.assertEqual(os.listdir(shared), [])
+            # A folder of one's own, reached through one's own link: the
+            # real path is what is told.
+            os.mkdir(os.path.join(base, "own"))
+            os.symlink("own", os.path.join(base, "link"))
+            args.output = os.path.join(base, "link", "new", "door.mp4")
+            # No folder is made for a path that was typed.
+            with self.assertRaisesRegex(h.ProtectError, "there is no folder " + re.escape(os.path.join(base, "own", "new"))):
+                h.cmd_clip(args)
+            self.assertEqual(os.listdir(os.path.join(base, "own")), [])
+            os.mkdir(os.path.join(base, "own", "new"))
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                h.cmd_clip(args)
+            self.assertEqual(out.getvalue().strip(), os.path.join(base, "own", "new", "door.mp4"))
+            with open(out.getvalue().strip(), "rb") as handle:
+                self.assertEqual(handle.read(), MP4)
+            # A snapshot's output goes the same way.
+            with self.assertRaisesRegex(h.ProtectError, "others may write there"):
+                h.write_private(os.path.join(shared, "a.jpg"), data=JPEG)
+            self.assertEqual(h.write_private(os.path.join(base, "own", "a.jpg"), data=JPEG),
+                             os.path.join(base, "own", "a.jpg"))
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+            os.remove(h.CONFIG_PATH)
 
     def test_a_helper_running_during_logout_leaves_no_session_behind(self):
         h.recordings_for(self.config, f"nvr_{CAMERA}")
@@ -516,7 +880,7 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
 
         class Greedy:
             def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
-                       dir_fd=None):
+                       dir_fd=None, stop=None, others=None):
                 taken.append(limit)
                 spend(40)
                 gate.wait(5)
@@ -584,14 +948,32 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
         start = time.time() - 3600
         request = {"id": 1, "op": "save", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 5,
                    "quality": "low"}
+        real_fstat = os.fstat
+
+        def someone_elses(fd):
+            info = real_fstat(fd)
+            if stat.S_ISLNK(info.st_mode):
+                return mock.Mock(st_mode=info.st_mode, st_uid=info.st_uid + 1)
+            return info
         try:
-            server.handle(request)
+            # A link someone else put there would choose where clips go:
+            # refused, and nothing is written through it.
+            with mock.patch.object(h.os, "fstat", someone_elses):
+                server.handle(request)
             reply = self.replies(out)[1]
             self.assertFalse(reply["ok"])
             self.assertIn("link", reply["error"])
             self.assertEqual(os.listdir(elsewhere), [])
+            # The user's own link is theirs to make: followed, and the
+            # path told is the real folder, with no link in it.
+            server.handle(dict(request, id=2))
+            reply = self.replies(out)[2]
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(os.path.dirname(reply["path"]), os.path.realpath(elsewhere))
+            self.assertEqual(os.listdir(elsewhere), [os.path.basename(reply["path"])])
         finally:
             os.remove(folder)
+            shutil.rmtree(elsewhere, ignore_errors=True)
 
     def test_half_written_saves_are_cleared_away(self):
         server, out = self.timeline_server()
@@ -658,7 +1040,7 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
 
         class Huge:
             def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
-                       dir_fd=None):
+                       dir_fd=None, stop=None, others=None):
                 raise h.ClipTooLarge("the clip is too large to keep in memory; try a lower quality")
 
         server.session = lambda console_id: (self.console, Huge())
@@ -727,11 +1109,39 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
                 path, fd = h.saved_clips_dir()
             os.close(fd)
             self.assertEqual(path, os.path.join(os.path.realpath(helpers.VIDEOS), "UniFi Protect"))
-            # A link put on the way after the path was worked out: refused,
-            # nothing is opened through it.
-            with mock.patch.object(h, "videos_dir", return_value=link), \
-                    mock.patch.object(h.os.path, "realpath", side_effect=lambda path: path):
-                with self.assertRaisesRegex(h.ProtectError, "it is a link"):
+            # Nothing is made before the folder it would be made in has
+            # been checked: refused means nothing was left behind either.
+            shutil.rmtree(folder, ignore_errors=True)
+            os.chmod(helpers.VIDEOS, 0o777)
+            with self.assertRaisesRegex(h.ProtectError, "others may rename things in " + re.escape(helpers.VIDEOS)):
+                h.saved_clips_dir()
+            self.assertFalse(os.path.lexists(folder))
+            os.chmod(helpers.VIDEOS, 0o755)
+            # A link that points up and back down is walked, never taken
+            # on its word; one that leads through a folder others can
+            # write in is refused like any other way there.
+            loose = os.path.join(elsewhere, "loose")
+            os.mkdir(loose)
+            os.chmod(loose, 0o777)
+            os.mkdir(os.path.join(loose, "inner"))
+            for target, fine in ((os.path.join("..", os.path.basename(elsewhere), "videos"), True),
+                                 (os.path.join(loose, "inner"), False)):
+                hop = os.path.join(elsewhere, "hop")
+                os.symlink(target, hop)
+                with mock.patch.object(h, "videos_dir", return_value=hop):
+                    if fine:
+                        path, fd = h.saved_clips_dir()
+                        os.close(fd)
+                        self.assertEqual(path, os.path.join(os.path.realpath(helpers.VIDEOS), "UniFi Protect"))
+                    else:
+                        with self.assertRaisesRegex(h.ProtectError, "others may rename things in "
+                                                    + re.escape(os.path.realpath(loose))):
+                            h.saved_clips_dir()
+                os.remove(hop)
+            # Links without end are given up on.
+            os.symlink("round", os.path.join(elsewhere, "round"))
+            with mock.patch.object(h, "videos_dir", return_value=os.path.join(elsewhere, "round")):
+                with self.assertRaisesRegex(h.ProtectError, "is a link"):
                     h.saved_clips_dir()
         finally:
             os.chmod(above, mode)
@@ -882,9 +1292,38 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
     def test_a_save_does_not_take_a_worker_from_the_stills(self):
         server, out = self.timeline_server()
         ran = {}
-        server.handle = lambda request: ran.setdefault(request["op"], threading.current_thread().name)
-        server.serve([json.dumps({"id": n, "op": op}) for n, op in enumerate(("save", "still", "clip"))], wait=True)
-        self.assertEqual(len(set(name.rsplit("_", 1)[0] for name in ran.values())), 3)
+        server.handle = lambda request: ran.setdefault(request["op"], threading.current_thread())
+        server.serve([json.dumps({"id": n, "op": op, "uid": f"nvr_{CAMERA}"})
+                      for n, op in enumerate(("save", "still", "clip"))], wait=True)
+        self.assertEqual(len(set(ran.values())), 3)
+        self.assertEqual(sorted(server.pools), [("clip", "nvr"), ("other", "nvr"), ("save", "nvr")])
+
+    def test_one_console_slow_to_answer_does_not_hold_up_another(self):
+        # Each console has workers and a queue of its own.
+        second = dict(self.console, id="barn", name="Barn")
+        server, out = self.timeline_server()
+        server.config = {"consoles": [self.console, second]}
+        server.refresh_config = lambda: None
+        go = threading.Event()
+
+        def handle(request):
+            if request["uid"].startswith("nvr_"):
+                go.wait(10)
+            server.reply(request["id"], ok=True)
+        server.handle = handle
+        with mock.patch.dict(h.TIMELINE_WORKERS, {"other": 1}):
+            lines = [json.dumps({"id": n, "op": "still", "uid": f"nvr_{CAMERA}"}) for n in range(3)]
+            lines.append(json.dumps({"id": "barn", "op": "still", "uid": f"barn_{CAMERA}"}))
+            threading.Timer(0.5, go.set).start()
+            thread = threading.Thread(target=server.serve, args=(lines,), kwargs={"wait": True})
+            thread.start()
+            deadline = time.time() + 5
+            while "barn" not in self.replies(out) and time.time() < deadline:
+                time.sleep(0.01)
+            # Answered while the first console's requests were all still held.
+            self.assertEqual(list(self.replies(out)), ["barn"])
+            thread.join()
+        self.assertEqual(len(self.replies(out)), 4)
 
     def test_a_save_may_take_longer_than_a_clip(self):
         server, out = self.timeline_server()
@@ -892,7 +1331,7 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
 
         class Slow:
             def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
-                       dir_fd=None):
+                       dir_fd=None, stop=None, others=None):
                 asked.update(limit=limit, deadline=deadline)
                 h.write_atomic(path, MP4)
 
@@ -972,7 +1411,7 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
 
         class Slow:
             def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
-                       dir_fd=None):
+                       dir_fd=None, stop=None, others=None):
                 with gate:
                     state["running"] += 1
                     state["calls"] += 1
@@ -1060,31 +1499,133 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
             go.wait(10)
             server.reply(request["id"], ok=True)
         server.handle = slow
-        pool = h.ThreadPoolExecutor(max_workers=1)
+        clip = {"op": "clip", "uid": f"nvr_{CAMERA}"}
         try:
-            with mock.patch.dict(h.TIMELINE_WAITING, {"clip": 2}):
-                server.enqueue(pool, "clip", {"id": 1, "op": "clip", "serial": 1})
+            with mock.patch.dict(h.TIMELINE_WAITING, {"clip": 2}), mock.patch.dict(h.TIMELINE_WORKERS, {"clip": 1}):
+                server.admit(dict(clip, id=1, serial=1))
                 self.assertTrue(begun.wait(5))
-                server.enqueue(pool, "clip", {"id": 2, "op": "clip", "serial": 1})
-                server.enqueue(pool, "clip", {"id": 3, "op": "clip", "serial": 1})
+                server.admit(dict(clip, id=2, serial=1))
+                server.admit(dict(clip, id=3, serial=1))
                 self.assertEqual(list(self.replies(out)), [3])
                 self.assertTrue(self.replies(out)[3]["busy"])
+                pool = server.pools[("clip", "nvr")]
                 # The playhead moves on: the one that had not begun is
                 # answered now, not when the slow one before it is done,
                 # and its place is free again.
                 server.note_serial({"serial": 2})
                 server.drop_superseded()
                 self.assertTrue(self.replies(out)[2]["superseded"])
-                self.assertEqual(server.waiting["clip"], 1)
-                server.enqueue(pool, "clip", {"id": 4, "op": "clip", "serial": 2})
+                # Free because it is gone from the queue itself: what is
+                # counted is what is held.
+                self.assertEqual(len(pool.items), 0)
+                self.assertEqual(server.held("clip"), 1)
+                server.admit(dict(clip, id=4, serial=2))
                 self.assertEqual(sorted(self.replies(out)), [2, 3])
+                # Moving about again and again behind a slow export: the
+                # queue never holds more than its limit, however often.
+                for serial in range(3, 60):
+                    server.note_serial({"serial": serial})
+                    server.drop_superseded()
+                    for n in range(3):
+                        server.admit(dict(clip, id=f"{serial}.{n}", serial=serial))
+                    self.assertLessEqual(len(pool.items) + pool.running, 2)
+                    self.assertEqual(len(pool.items), 1)
         finally:
             go.set()
-            pool.shutdown(wait=True)
+            server.pools[("clip", "nvr")].close(wait=True)
         replies = self.replies(out)
-        self.assertEqual(sorted(replies), [1, 2, 3, 4])
-        self.assertTrue(replies[1]["ok"] and replies[4]["ok"])
-        self.assertEqual(server.waiting["clip"], 0)
+        self.assertTrue(replies[1]["ok"])
+        self.assertEqual(server.held("clip"), 0)
+
+    def test_a_clip_being_exported_is_stopped_when_the_playhead_moves_on(self):
+        server, out = self.timeline_server()
+        begun, stops = threading.Event(), []
+
+        class Slow:
+            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
+                       dir_fd=None, stop=None, others=None):
+                stops.append(stop)
+                begun.set()
+                for _ in range(500):
+                    if stop.wanted:
+                        raise h.Stopped()
+                    time.sleep(0.01)
+                h.write_atomic(path, MP4)
+
+        server.session = lambda console_id: (self.console, Slow())
+        start = (time.time() - 7200) // 60 * 60
+        clip = {"op": "clip", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 60, "quality": "low"}
+        thread = threading.Thread(target=server.handle, args=(dict(clip, id=1, serial=1),))
+        thread.start()
+        self.assertTrue(begun.wait(5))
+        # A newer request for the very same clip: the export goes on.
+        server.note_serial({"serial": 2})
+        server.drop_superseded(dict(clip, serial=2))
+        self.assertFalse(stops[0].wanted)
+        # A move within the same minute sends no new request for this
+        # camera; another camera's does not make this one unwanted.
+        server.note_serial({"serial": 3})
+        server.drop_superseded(dict(clip, uid="nvr_cam2", start=start + 600, end=start + 660, serial=3))
+        server.drop_superseded({"op": "still", "uid": f"nvr_{CAMERA}", "serial": 3})
+        self.assertFalse(stops[0].wanted)
+        # This camera's playhead leaves for another clip: stopped, and said so.
+        server.drop_superseded(dict(clip, start=start + 600, end=start + 660, serial=3))
+        thread.join(5)
+        self.assertTrue(self.replies(out)[1]["superseded"])
+        self.assertEqual(server.running_clips, {})
+
+    def test_a_save_can_be_cancelled(self):
+        server, out = self.timeline_server()
+        begun = threading.Event()
+
+        class Slow:
+            def export(self, camera_id, start, end, quality, path, limit=None, spend=None, deadline=None,
+                       dir_fd=None, stop=None, others=None):
+                begun.set()
+                for _ in range(500):
+                    if stop.wanted:
+                        raise h.Stopped()
+                    time.sleep(0.01)
+
+        server.session = lambda console_id: (self.console, Slow())
+        folder = tempfile.mkdtemp()
+        start = time.time() - 3600
+        save = {"op": "save", "uid": f"nvr_{CAMERA}", "start": start, "end": start + 60, "quality": "low"}
+        with mock.patch.object(h, "saved_clips_dir", lambda: (folder, os.open(folder, os.O_RDONLY))):
+            thread = threading.Thread(target=server.serve, args=([json.dumps(dict(save, id="a")),
+                                                                  json.dumps(dict(save, id="b"))],),
+                                      kwargs={"wait": True})
+            thread.start()
+            self.assertTrue(begun.wait(5))
+            # One waiting (a console exports one save at a time), one under way.
+            server.admit({"id": "c1", "op": "cancel", "save": "b"})
+            server.admit({"id": "c2", "op": "cancel", "save": "a"})
+            thread.join(5)
+        replies = self.replies(out)
+        self.assertTrue(replies["a"]["cancelled"] and replies["b"]["cancelled"])
+        self.assertTrue(replies["c1"]["ok"] and replies["c2"]["ok"])
+        self.assertEqual(os.listdir(folder), [])
+        self.assertEqual((server.saving, server.saving_names), ({}, set()))
+        shutil.rmtree(folder, ignore_errors=True)
+
+    def test_an_overlong_request_line_is_never_held_whole(self):
+        stream = io.BytesIO(b'{"id": 1}\n' + b"x" * 5000 + b"\n" + b'{"id": 2}\n' + b"y" * 300)
+        self.assertEqual(list(h.bounded_lines(stream, 100)), ['{"id": 1}\n', '{"id": 2}\n'])
+
+    def test_stills_have_a_budget_together(self):
+        server, out = self.timeline_server()
+        server.session = lambda console_id: (self.console, mock.Mock(spec=["still"], still=lambda *a: JPEG))
+        request = {"op": "still", "uid": f"nvr_{CAMERA}", "at": time.time() - 3600, "quality": "low"}
+        with mock.patch.object(h, "TIMELINE_STILLS_KEPT", 3):
+            for n, slot in enumerate("abcdef"):
+                server.handle(dict(request, id=n, slot=slot))
+        # The pairs longest unasked-for went, with their files.
+        self.assertEqual([slot for _, slot in server.stills], ["d", "e", "f"])
+        self.assertEqual(len(os.listdir(os.path.join(server.folder, "stills"))), 3)
+        with mock.patch.object(h, "TIMELINE_STILLS_BYTES", len(JPEG) + 1):
+            server.handle(dict(request, id=9, slot="g"))
+        self.assertEqual([slot for _, slot in server.stills], ["g"])
+        self.assertEqual(server.stills_bytes, len(JPEG))
 
     def test_old_timeline_clips_are_pruned(self):
         folder = os.path.join(h.TIMELINE_DIR, "1", "clips")

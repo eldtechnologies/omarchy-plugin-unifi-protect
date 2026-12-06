@@ -423,6 +423,13 @@ ShellRoot {
     saveNoteTimer.restart()
   }
 
+  // The save under way, for cancelling it: a console slow to send must not
+  // keep the next save waiting for as long as it likes.
+  property int saveRequest: 0
+  function cancelSave() {
+    if (saving && saveRequest > 0) ask({ op: "cancel", save: saveRequest }, function(reply) { })
+  }
+
   function saveClip() {
     var camera = saveCamera
     // A marked stretch can be saved from live too: dragging up to the
@@ -448,9 +455,12 @@ ShellRoot {
     saveNoteTimer.stop()
     saveNote = "Saving " + what + "…"
     saveFailed = false
-    ask({ op: "save", uid: camera.uid, start: start, end: end, quality: focusQuality }, function(reply) {
+    saveRequest = ask({ op: "save", uid: camera.uid, start: start, end: end, quality: focusQuality }, function(reply) {
       shell.saving = false
-      if (reply.ok) {
+      shell.saveRequest = 0
+      if (reply.cancelled) {
+        shell.saveSaid("Not saved: " + what + " was cancelled", false)
+      } else if (reply.ok) {
         var home = Quickshell.env("HOME") || ""
         var path = String(reply.path || "")
         if (home !== "" && path.indexOf(home + "/") === 0) path = "~" + path.slice(home.length)
@@ -470,6 +480,39 @@ ShellRoot {
     onTriggered: shell.saveNote = ""
   }
 
+  // ---- the session locked ----
+  // A locked screen shows nothing of this window, but streams would go on
+  // playing behind it, an enlarged camera's sound included. Hyprland is
+  // asked every few seconds; while it says locked, live streams are
+  // stopped, a recording is paused and nothing sounds.
+  property bool locked: false
+  onLockedChanged: if (locked && reviewing && !paused) togglePause()
+
+  Process {
+    id: lockAsk
+    property int ticks: 0
+    command: ["hyprctl", "-j", "locked"]
+    stdout: SplitParser {
+      onRead: function(line) {
+        if (line.length > 200) return
+        var said = /"locked"\s*:\s*(true|false)/.exec(line)
+        if (said) shell.locked = said[1] === "true"
+      }
+    }
+  }
+
+  Timer {
+    interval: 3000
+    repeat: true
+    running: true
+    onTriggered: {
+      // One that has not answered by the next asking is ended.
+      if (lockAsk.running) { if (++lockAsk.ticks > 1) lockAsk.running = false; return }
+      lockAsk.ticks = 0
+      lockAsk.running = true
+    }
+  }
+
   // ---- the helper, for stills, clips and the lanes ----
   property bool backendReady: false
   property var pendingReplies: ({})
@@ -480,40 +523,92 @@ ShellRoot {
   readonly property int pendingMax: 256
   property int nextRequest: 1
 
+  // How long an answer is waited for, in seconds, by kind of request: a
+  // little past what the helper allows itself. A request it never answers
+  // (a line it could not read) is given up on then, and its place freed.
+  readonly property var answerWithin: ({ save: 3700, clip: 900, index: 600, still: 300, cancel: 30 })
+
+  // Returns the request's id, or 0 when it was not sent.
   function ask(request, callback) {
-    if (!backendReady) return
+    if (!backendReady) return 0
     if (pendingCount >= pendingMax) {
       // Not from within the asker: it may ask again when told.
       Qt.callLater(callback, { ok: false, busy: true, error: "too many requests are waiting" })
-      return
+      return 0
     }
     request.id = nextRequest++
-    pendingReplies[request.id] = callback
+    pendingReplies[request.id] = { callback: callback, op: request.op,
+                                   until: Date.now() + (answerWithin[request.op] || 300) * 1000 }
     pendingCount++
     backend.write(JSON.stringify(request) + "\n")
+    return request.id
+  }
+
+  function answer(id, reply) {
+    if (!Object.prototype.hasOwnProperty.call(pendingReplies, id)) return
+    var entry = pendingReplies[id]
+    delete pendingReplies[id]
+    pendingCount--
+    entry.callback(reply)
   }
 
   function backendReply(line) {
+    var reply = null
+    // One answer is one line of at most a megabyte or two (the helper
+    // bounds what it sends): anything longer is not an answer.
+    if (line.length > 4 * 1024 * 1024) return
+    try { reply = JSON.parse(line) } catch (error) { return }
+    if (!reply || typeof reply !== "object") return
     try {
-      var reply = JSON.parse(line)
-      var callback = pendingReplies[reply.id]
-      if (callback) {
-        delete pendingReplies[reply.id]
-        pendingCount--
-        callback(reply)
-      }
+      answer(reply.id, reply)
     } catch (error) {
-      // A tile that asked is gone (another page), or the line was not ours.
+      // A tile that asked is gone (another page).
     }
   }
 
+  // Requests the helper has not answered in their time.
+  Timer {
+    interval: 5000
+    repeat: true
+    running: shell.backendReady && shell.pendingCount > 0
+    onTriggered: {
+      var now = Date.now(), late = []
+      for (var id in shell.pendingReplies)
+        if (shell.pendingReplies[id].until < now) late.push(id)
+      for (var i = 0; i < late.length; i++) {
+        var op = shell.pendingReplies[late[i]].op
+        try { shell.answer(late[i], { ok: false, error: "no answer from the recordings helper" }) } catch (error) { }
+        // Given up on here: not held there either (its place is free by
+        // now; a cancel itself is simply let go).
+        if (op !== "cancel") shell.ask({ op: "cancel", request: Number(late[i]) }, function(reply) { })
+      }
+    }
+  }
+
+  // Console by console: each has its own answer, so one slow to give it
+  // holds up no other's lanes; and a console is not asked again while its
+  // last answer is still awaited.
+  property var indexAsked: ({})
   function loadIndex() {
-    var uids = []
-    for (var i = 0; i < cameras.length; i++) uids.push(cameras[i].uid)
-    ask({ op: "index", uids: uids }, function(reply) {
-      if (!reply.ok) return
-      shell.index = reply.cameras || {}
-      shell.indexLoaded = true
+    var byConsole = {}
+    for (var i = 0; i < cameras.length; i++) {
+      var consoleId = String(cameras[i].uid).split("_")[0]
+      if (!byConsole[consoleId]) byConsole[consoleId] = []
+      byConsole[consoleId].push(cameras[i].uid)
+    }
+    Object.keys(byConsole).forEach(function(consoleId) {
+      if (shell.indexAsked[consoleId]) return
+      var sent = shell.ask({ op: "index", uids: byConsole[consoleId] }, function(reply) {
+        shell.indexAsked[consoleId] = false
+        if (!reply.ok) return
+        var merged = {}
+        for (var uid in shell.index) merged[uid] = shell.index[uid]
+        var answered = reply.cameras || {}
+        for (uid in answered) merged[uid] = answered[uid]
+        shell.index = merged
+        shell.indexLoaded = true
+      })
+      if (sent) shell.indexAsked[consoleId] = true
     })
   }
 
@@ -534,6 +629,8 @@ ShellRoot {
       backendSettled.stop()
       shell.pendingReplies = ({})
       shell.pendingCount = 0
+      shell.indexAsked = ({})
+      shell.saveRequest = 0
       if (shell.saving) {
         shell.saving = false
         shell.saveSaid("Could not save: the recordings helper stopped", true)
@@ -606,12 +703,28 @@ ShellRoot {
     onTriggered: shell.settle()
   }
 
-  FileView {
-    path: Quickshell.env("ELD_UNIFI_PROTECT_WALL") || ""
-    printErrors: false
-    onLoaded: {
+  // What the helper wrote for this window, read within a size: `head`
+  // hands over no more, where a FileView would read the file whole.
+  // Without its config within a few seconds there is no window to show.
+  Timer {
+    interval: 5000
+    running: true
+    onTriggered: if (!wallConfig.read) Qt.quit()
+  }
+
+  Process {
+    id: wallConfig
+    readonly property int limit: 4 * 1024 * 1024
+    property bool read: false
+    running: (Quickshell.env("ELD_UNIFI_PROTECT_WALL") || "") !== ""
+    command: ["sh", "-c", 'test -f "$1" && test "$(stat -L -c %s -- "$1")" -le "$2" && exec head -c "$2" -- "$1"',
+              "sh", Quickshell.env("ELD_UNIFI_PROTECT_WALL") || "", String(limit)]
+    stdout: StdioCollector { id: wallConfigText }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) { Qt.quit(); return }
+      read = true
       try {
-        var data = JSON.parse(text())
+        var data = JSON.parse(wallConfigText.text)
         shell.snapshotDir = data.snapshotDir || ""
         shell.multiConsole = data.multiConsole === true
         shell.soundDefault = data.sound !== false
@@ -630,7 +743,6 @@ ShellRoot {
         Qt.quit()
       }
     }
-    onLoadFailed: Qt.quit()
   }
 
   // Hides the key hints a few seconds after the last keypress or move.
@@ -638,6 +750,31 @@ ShellRoot {
     id: hintTimer
     interval: 4000
     running: true
+  }
+
+  // A console's picture, decoded within a box whatever its shape. With a
+  // fill mode that keeps the shape, Qt scales a picture to the sourceSize's
+  // width, up as well as down, so a narrow one becomes enormous. Stretch
+  // with both sides given never enlarges and fits it inside the box; the
+  // item is then sized to fit the tile.
+  component Picture: Item {
+    id: picture
+    property alias source: decoded.source
+    property int box: 1280
+    clip: true
+
+    Image {
+      id: decoded
+      anchors.centerIn: parent
+      fillMode: Image.Stretch
+      sourceSize: Qt.size(picture.box, picture.box)
+      asynchronous: true
+      cache: false
+      readonly property real fit: implicitWidth > 0 && implicitHeight > 0
+        ? Math.min(picture.width / implicitWidth, picture.height / implicitHeight) : 0
+      width: implicitWidth * fit
+      height: implicitHeight * fit
+    }
   }
 
   component Stream: Item {
@@ -657,7 +794,7 @@ ShellRoot {
     property string error: ""
 
     function start() {
-      if (playUrl === "") return
+      if (playUrl === "" || shell.locked) return
       counted = false
       // Setting the same URL again would not reconnect: the player resumes
       // its dead stream, reports it as buffered and freezes. Clear it first.
@@ -682,16 +819,18 @@ ShellRoot {
     onPlayUrlChanged: start()
     Component.onCompleted: start()
 
+    // Nothing streams behind a locked screen; it starts again after.
+    readonly property bool held: shell.locked
+    onHeldChanged: {
+      if (held) { retry.stop(); player.stop(); player.source = "" }
+      else reconnect()      // the relay may have gone meanwhile: by the helper
+    }
+
     // A frame to look at while the stream connects.
-    Image {
+    Picture {
       anchors.fill: parent
       visible: !stream.live && stream.snapshot !== ""
       source: stream.snapshot
-      // Decoded at tile size, whatever size the console's JPEG claims.
-      sourceSize.width: 1280
-      fillMode: Image.PreserveAspectFit
-      asynchronous: true
-      cache: false
       opacity: 0.5
     }
 
@@ -705,7 +844,7 @@ ShellRoot {
       id: audio
       // Follow the system default if it changes while the wall is up.
       device: shell.mediaDevices.defaultAudioOutput
-      muted: shell.muted
+      muted: shell.muted || shell.locked
     }
 
     MediaPlayer {
@@ -739,20 +878,37 @@ ShellRoot {
     Timer {
       id: retry
       interval: 3000
-      onTriggered: {
-        player.stop()
-        // Twice in a row: the URL itself may be stale (the relay restarted
-        // with a new port and token). Ask the helper for a fresh one rather
-        // than knocking on a port that is no longer ours.
-        if (stream.failures >= 2 && shell.cli !== "" && stream.uid !== "" && !refresh.running) {
-          refresh.forKey = stream.key
-          refresh.stale = stream.playUrl
-          refresh.command = [shell.cli, "stream", stream.uid, "--quality", stream.quality]
-          refresh.running = true
-        } else {
-          stream.start()
-        }
+      onTriggered: stream.reconnect()
+    }
+
+    // To an address given earlier: only by way of the helper. The relay
+    // may have stopped (it does when nothing has played for a minute, as
+    // behind a locked screen) or restarted with a new port and token, and
+    // the port it had is then anybody's to listen on. An address is tried
+    // again only once the helper has said the relay behind it is running.
+    // Every way out of here leaves a stream starting or a timer set.
+    function reconnect() {
+      player.stop()
+      if (shell.locked) return        // started again when unlocked
+      if (shell.cli === "" || stream.uid === "") { stream.start(); return }
+      if (refresh.running) {          // another camera's answer is awaited: in a moment
+        retry.interval = 3000
+        retry.restart()
+        return
       }
+      refresh.forKey = stream.key
+      refresh.stale = stream.playUrl
+      refresh.command = [shell.cli, "stream", stream.uid, "--quality", stream.quality]
+      refresh.running = true
+      refreshWait.restart()
+    }
+
+    // The helper answers in seconds; one that has not in half a minute is
+    // ended, and the tile tries again later.
+    Timer {
+      id: refreshWait
+      interval: 30000
+      onTriggered: if (refresh.running) refresh.signal(9)
     }
 
     Process {
@@ -761,10 +917,19 @@ ShellRoot {
       property string stale: ""
       stdout: StdioCollector { id: refreshOut }
       onExited: function(exitCode) {
-        // The view moved on to another camera meanwhile: not ours to use.
-        if (forKey !== stream.key) return
+        refreshWait.stop()
+        // The view moved on to another camera meanwhile: not ours to use;
+        // asked anew for the one shown now.
+        if (forKey !== stream.key) {
+          if (!stream.live) { stream.counted = false; stream.failed("") }
+          return
+        }
         var fresh = refreshOut.text.trim()
-        if (exitCode === 0 && fresh.indexOf("rtsp://127.0.0.1:") === 0 && fresh !== stale)
+        if (exitCode !== 0) {
+          // No word from the helper: nothing is reconnected to; later.
+          stream.counted = false
+          stream.failed("")
+        } else if (/^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(fresh) && fresh !== stale)
           shell.setFreshUrl(forKey, fresh)      // playUrl changes and starts it
         else
           stream.start()
@@ -852,7 +1017,7 @@ ShellRoot {
     AudioOutput {
       id: deckAudio
       device: shell.mediaDevices.defaultAudioOutput
-      muted: shell.muted
+      muted: shell.muted || shell.locked
     }
 
     MediaPlayer {
@@ -1225,6 +1390,11 @@ ShellRoot {
           playback.busy()
           return
         }
+        if (reply.superseded || reply.cancelled) {
+          // Dropped for a move of the playhead: asked again when wanted.
+          if (playback.fetchedAhead === next) playback.fetchedAhead = -1
+          return
+        }
         if (!reply.ok) return
         // Only for the minute coming up, or just begun, and only if
         // nothing has it already or is using the deck out of sight.
@@ -1308,15 +1478,13 @@ ShellRoot {
     }
 
     // The frame under the playhead, until the clip from there plays.
-    Image {
+    Picture {
       anchors.fill: parent
       // While dragging, the latest frame there is; afterwards only one
       // from about where the playhead is, never an old one flashing back.
       visible: playback.stillPath !== "" && playback.problem === ""
                && (shell.scrubbing || (playback.stillFresh && !playback.videoShowing))
       source: playback.stillPath !== "" ? "file://" + playback.stillPath : ""
-      fillMode: Image.PreserveAspectFit
-      cache: false
     }
 
     Text {
@@ -1412,7 +1580,8 @@ ShellRoot {
       anchors.verticalCenter: liveButton.verticalCenter
       spacing: 6
       Rectangle {
-        readonly property bool usable: !shell.saving && !saveButtons.tooLong && !!shell.saveCamera && shell.backendReady
+        readonly property bool usable: (shell.saving ? shell.saveRequest > 0 : !saveButtons.tooLong && !!shell.saveCamera)
+                                       && shell.backendReady
         width: saveLabel.implicitWidth + 24
         height: 28
         radius: 14
@@ -1421,7 +1590,7 @@ ShellRoot {
           id: saveLabel
           textFormat: Text.PlainText
           anchors.centerIn: parent
-          text: shell.saving ? "Saving…"
+          text: shell.saving ? "Saving… (cancel)"
                 : saveButtons.tooLong ? "Too long to save"
                 : "Save clip (" + (saveButtons.marked >= 120 ? Math.round(saveButtons.marked / 6) / 10 + " min"
                                                              : Math.round(saveButtons.marked) + " s") + ")"
@@ -1434,7 +1603,7 @@ ShellRoot {
           anchors.fill: parent
           hoverEnabled: true
           cursorShape: parent.usable ? Qt.PointingHandCursor : Qt.ArrowCursor
-          onClicked: if (parent.usable) shell.saveClip()
+          onClicked: if (parent.usable) { if (shell.saving) shell.cancelSave(); else shell.saveClip() }
         }
       }
       Rectangle {

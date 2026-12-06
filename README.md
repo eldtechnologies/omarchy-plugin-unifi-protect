@@ -15,7 +15,7 @@ colour when an armed camera has seen something, turns that colour when a
 camera is offline, and gets a small dot when a console could not be reached
 on the last poll.
 
-Version 0.7.2 · [Changelog](CHANGELOG.md) · MIT licensed · by ELD Technologies
+Version 0.7.3 · [Changelog](CHANGELOG.md) · MIT licensed · by ELD Technologies
 
 ![The camera wall: six cameras live, maximized, with the Omarchy bar above](docs/screenshots/wall.jpg)
 
@@ -257,7 +257,8 @@ its start and `O` at its end, up to ten minutes (hold Shift to drag
 without marking). While a stretch is marked, a **Save clip** button at
 the top right does the same as `S`. Without marks, `S` saves the half
 minute around the playhead. The file is private to you (mode 0600), like
-everything else the plugin writes.
+everything else the plugin writes. While a clip is being saved the button
+reads "Saving… (cancel)": click it to end the save.
 
 Recordings play in one-minute clips at low quality in the grid
 (`--playback-quality`) and at the enlarged quality for an enlarged camera.
@@ -376,8 +377,11 @@ The password is kept like the API key: in your keyring, or in a file only you
 can read when there is no keyring. `eld-unifi-protect logout <console>`
 removes it. Clips are exported by Protect as MP4, padded by 3 seconds either
 side and capped at 5 minutes. They are kept in memory (the runtime
-directory), at most 25 clips or 600 MB, and are gone at logout, when the
-console is removed, or at reboot.
+directory), at most 25 clips or 600 MB with the one being fetched (300 MB
+at most), and are gone at logout, when the console is removed, or at
+reboot. Pictures and clips are only kept there while an eighth of the
+runtime directory (at least 64 MB, at most 512 MB) stays free for the
+rest of your session; `eld-unifi-protect doctor` says when it does not.
 
 ```bash
 eld-unifi-protect login nvr                       # username, password prompt
@@ -385,6 +389,16 @@ eld-unifi-protect recordings "Front Door"         # last 24 h: time, kind, lengt
 eld-unifi-protect clip "Front Door" --start 1791811452 --end 1791811470 --play
 eld-unifi-protect clip "Front Door" --start 1791811452 --end 1791811470 -o door.mp4
 ```
+
+`-o` (and `snapshot -o`) writes a new file only you can read, into a folder
+of your own that is already there: one that others can write in, `/tmp`
+for one, is refused, by the rules the timeline's saved clips follow.
+Saving a clip, here or in the timeline, needs `ffprobe` (part of ffmpeg):
+the clip is checked to be a movie before it is written.
+
+A camera's name typed on a command line can be read by other users of the
+machine while the command runs. Where that matters, give the camera's id
+instead (`eld-unifi-protect cameras` lists them): it says nothing.
 
 These are the endpoints Protect's own web app uses, not its published API.
 Other tools, such as Home Assistant's UniFi Protect integration, rely on them
@@ -401,7 +415,7 @@ eld-unifi-protect timeline              # toggle the timeline
 omarchy-shell com.eldtechnologies.unifi-protect timeline   # ... with the widget's settings
 omarchy-shell com.eldtechnologies.unifi-protect toggle
 omarchy-shell com.eldtechnologies.unifi-protect live "Front Door"
-omarchy-shell com.eldtechnologies.unifi-protect recordings "Front Door"
+omarchy-shell com.eldtechnologies.unifi-protect recordings "Front Door"   # or a camera id
 omarchy-shell com.eldtechnologies.unifi-protect alertStatus   # JSON: alerting, latest alert
 eld-unifi-protect cameras               # list cameras and their ids
 eld-unifi-protect live <camera-id>      # straight to mpv

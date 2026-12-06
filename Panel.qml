@@ -43,12 +43,86 @@ Panel {
   readonly property string releaseUrl: homepage !== "" && pluginVersion !== ""
                                        ? homepage + "/releases/tag/v" + pluginVersion : ""
 
-  FileView {
+  // A file read into the shell, never more of it than `limit` bytes.
+  //
+  // This panel runs in the process that draws the bar and the lock screen.
+  // A FileView reads a whole file before anything can look at its size, so
+  // nothing here is read that way, the helper's own files included. A file
+  // longer than the limit counts as unreadable. The FileView only watches
+  // for changes (preload: false: it reads nothing). What the helper prints
+  // for the panel is bounded at its source (CappedOutput in the helper:
+  // 4 MiB for all a command prints, each answer far below).
+  //
+  // The size is asked first, in bytes, and nothing is read of a file past
+  // the limit (nor of anything but a plain file); `head` then caps what is
+  // handed over should the file have grown meanwhile. A reader that has
+  // not ended in five seconds (a filesystem that hangs) is killed, and
+  // counts as failed.
+  component BoundedFile: Item {
+    id: file
+    property string path: ""
+    property int limit: 256 * 1024
+    property bool watch: true
+    property bool again: false
+    signal loaded(string text)
+    signal failed()
+
+    function reload() {
+      if (path === "") return
+      if (reader.running) { again = true; return }
+      reader.done = false
+      reader.running = true
+      watchdog.restart()
+    }
+
+    // Says how the read went, once. A change that came meanwhile is read
+    // when the reader has gone (onExited), not before.
+    function finish(text) {
+      if (reader.done) return
+      reader.done = true
+      watchdog.stop()
+      if (text === null) file.failed()
+      else file.loaded(text)
+    }
+
+    Timer {
+      id: watchdog
+      interval: 5000
+      onTriggered: {
+        reader.signal(9)
+        file.finish(null)
+      }
+    }
+
+    onPathChanged: reload()
+
+    FileView {
+      path: file.watch ? file.path : ""
+      watchChanges: true
+      preload: false
+      printErrors: false
+      onFileChanged: file.reload()
+    }
+
+    Process {
+      id: reader
+      property bool done: true
+      command: ["sh", "-c", 'test -f "$1" && test "$(stat -L -c %s -- "$1")" -le "$2" && exec head -c "$2" -- "$1"',
+                "sh", file.path, String(file.limit)]
+      stdout: StdioCollector { id: collected }
+      onExited: function(exitCode) {
+        file.finish(exitCode === 0 ? collected.text : null)
+        if (file.again) { file.again = false; file.reload() }
+      }
+    }
+  }
+
+  BoundedFile {
     path: root.pluginDir + "manifest.json"
-    printErrors: false
-    onLoaded: {
+    watch: false
+    onLoaded: function(text) {
       try {
-        var manifest = JSON.parse(text())
+        var manifest = JSON.parse(text)
         root.pluginVersion = manifest.version || ""
         root.homepage = String(manifest.homepage || "").replace(/\/+$/, "")
       } catch (error) { }
@@ -610,6 +684,12 @@ Panel {
         var clip = JSON.parse(clipOut.text)
         root.clipError = ""
         root.playingClip = { start: clip.start, end: clip.end, eventStart: eventStart, eventEnd: eventEnd }
+        // A clip the helper keeps in its own folder, or nothing.
+        if (!/^\/[^\n\r]{1,300}\/eld-unifi-protect\/clips\/[0-9a-f]{24}\.mp4$/.test(String(clip.path))
+            || String(clip.path).indexOf(root.runtimeDir + "/clips/") !== 0) {
+          root.clipError = "Unexpected answer from the helper"
+          return
+        }
         player.source = "file://" + clip.path
         player.play()
       } catch (error) {
@@ -841,7 +921,10 @@ Panel {
     }
     root.setupError = ""
     root.setupBusy = "Reaching " + host + "…"
-    setupProbe.command = [root.cli, "setup-probe", host]
+    // The address goes on stdin: command lines are readable by every
+    // local user.
+    setupProbe.secret = host
+    setupProbe.command = [root.cli, "setup-probe"]
     setupProbe.running = true
   }
 
@@ -853,10 +936,12 @@ Panel {
     }
     root.setupError = ""
     root.setupBusy = "Checking the key with " + root.setupHost + "…"
-    // Key, then name, on stdin: nothing typed here lands on a command line.
-    setupSave.secret = keyField.text.trim() + "\n" + nameField.text.trim().replace(/[\r\n]/g, " ")
+    // Key, name, address and the certificate's fingerprint, a line each
+    // on stdin: nothing of the setup lands on a command line.
+    setupSave.secret = [keyField.text.trim(), nameField.text.trim(), root.setupHost, root.setupPin]
+      .map(function(line) { return String(line).replace(/[\r\n]/g, " ") }).join("\n")
     keyField.text = ""
-    setupSave.command = [root.cli, "setup-save", "--host", root.setupHost, "--pin", root.setupPin]
+    setupSave.command = [root.cli, "setup-save"]
     setupSave.running = true
   }
 
@@ -867,9 +952,15 @@ Panel {
 
   Process {
     id: setupProbe
+    property string secret: ""
     running: false
+    stdinEnabled: true
     stdout: StdioCollector { id: probeOut }
     stderr: StdioCollector { id: probeErr }
+    onStarted: {
+      write(secret + "\n")
+      secret = ""
+    }
     onExited: function(exitCode) {
       root.setupBusy = ""
       if (exitCode !== 0) {
@@ -930,41 +1021,36 @@ Panel {
     onTriggered: root.setupDone = ""
   }
 
-  FileView {
+  // The helper's files, each within what the helper can write there: a
+  // camera is a few hundred bytes of state.json, and it lists at most 256
+  // per console; an index entry or an alert is under a hundred.
+  BoundedFile {
     id: stateFile
     path: root.statePath
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.applyState(text())
-    onLoadFailed: root.state = ({})
+    limit: 2 * 1024 * 1024
+    onLoaded: function(text) { root.applyState(text) }
+    onFailed: root.state = ({})
   }
 
-  FileView {
+  BoundedFile {
     id: indexFile
     path: root.snapDir + "/index.json"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.applyIndex(text())
+    limit: 512 * 1024
+    onLoaded: function(text) { root.applyIndex(text) }
   }
 
-  FileView {
+  BoundedFile {
     path: root.runtimeDir + "/alerts.json"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: { try { root.alertsData = JSON.parse(text()) } catch (error) { } }
+    limit: 512 * 1024
+    onLoaded: function(text) { try { root.alertsData = JSON.parse(text) } catch (error) { } }
   }
 
-  FileView {
+  BoundedFile {
     path: root.runtimeDir + "/alerts-ack.json"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: {
+    limit: 16 * 1024
+    onLoaded: function(text) {
       try {
-        var ack = JSON.parse(text())
+        var ack = JSON.parse(text)
         root.ackedAt = ack.ackedAt || 0
         root.clearedAt = ack.clearedAt || 0
         root.ackedSeq = ack.ackedSeq
@@ -1059,6 +1145,34 @@ Panel {
     onTriggered: root.reloadState()
   }
 
+  // The session locked while something plays here: a locked screen shows
+  // nothing of the panel, but the stream, and its sound, would go on behind
+  // it. Hyprland is asked every few seconds while a camera or a recording
+  // is open, and live view is left when it says locked.
+  Process {
+    id: lockAsk
+    property int ticks: 0
+    command: ["hyprctl", "-j", "locked"]
+    stdout: SplitParser {
+      onRead: function(line) {
+        if (line.length > 200) return
+        if (/"locked"\s*:\s*true/.test(line) && root.liveMode) root.closeLive()
+      }
+    }
+  }
+
+  Timer {
+    interval: 3000
+    repeat: true
+    running: root.liveMode
+    onTriggered: {
+      // One that has not answered by the next asking is ended.
+      if (lockAsk.running) { if (++lockAsk.ticks > 1) lockAsk.running = false; return }
+      lockAsk.ticks = 0
+      lockAsk.running = true
+    }
+  }
+
   // Snapshot loop, alive only while the panel is open on the grid. In live
   // view the stream replaces it, so the console is not serving both.
   Process {
@@ -1086,6 +1200,13 @@ Panel {
       var url = streamOut.text.trim()
       // Ignore a late answer for a camera the user has already left.
       if (cameraKey !== root.liveCamera.uid + ":" + root.liveQuality) return
+      // The helper's relay on this machine, or demo mode's file: nothing
+      // else is handed to the player.
+      if (!/^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(url)
+          && !/^file:\/\/\/[^\n\r]{1,400}$/.test(url)) {
+        root.liveError = "could not open the stream"
+        return
+      }
       player.source = url
       player.play()
     }
@@ -1135,38 +1256,84 @@ Panel {
     onClicked: if (enabled) triggered()
   }
 
+  // A console's picture, decoded within a box whatever its shape.
+  //
+  // With a fill mode that keeps the shape, Qt scales a picture to the
+  // sourceSize's width, up as well as down: a sliver 32 x 4000 becomes
+  // 960 x 120000, half a gigabyte, in the process that draws the lock
+  // screen. Stretch with both sides of sourceSize given never enlarges
+  // and fits the picture inside the box, so what is decoded is at most
+  // box x box pixels. Filling or fitting the tile is then done by sizing
+  // the item. (The helper also refuses pictures of such shapes, and all
+  // but sequential JPEGs with every component in one scan, which alone
+  // decode to a small size without holding the whole picture.)
+  component Picture: Item {
+    id: picture
+    property alias source: decoded.source
+    property alias status: decoded.status
+    property alias cache: decoded.cache
+    property bool fill: true
+    property int box: 960
+    clip: true
+
+    Image {
+      id: decoded
+      anchors.centerIn: parent
+      fillMode: Image.Stretch
+      sourceSize: Qt.size(picture.box, picture.box)
+      asynchronous: true
+      readonly property real fit: implicitWidth > 0 && implicitHeight > 0
+        ? (picture.fill ? Math.max(picture.width / implicitWidth, picture.height / implicitHeight)
+                        : Math.min(picture.width / implicitWidth, picture.height / implicitHeight))
+        : 0
+      width: implicitWidth * fit
+      height: implicitHeight * fit
+    }
+  }
+
   // Two images, swapped once the new frame has decoded, so a refresh never
-  // flashes an empty tile between snapshots.
+  // flashes an empty tile between snapshots. While not `active` (a tile
+  // scrolled out of view) it holds no picture at all: what the shell keeps
+  // decoded is what is on screen, however many cameras a console lists.
   component Snapshot: Item {
     id: snap
     property string url: ""
     property int front: 0
+    property bool active: true
+    // Twice the tile's width, for a sharp picture on a dense screen.
+    readonly property int box: Math.max(160, Math.min(960, Math.ceil(width * 2 / 160) * 160))
     clip: true
 
     onUrlChanged: {
-      if (url === "") return
+      if (url === "" || !active) return
       var back = front === 0 ? imageB : imageA
       back.source = url
     }
+    onActiveChanged: {
+      if (!active) {
+        imageA.source = ""
+        imageB.source = ""
+      } else if (url !== "") {
+        (front === 0 ? imageA : imageB).source = url
+      }
+    }
 
-    Image {
+    Picture {
       id: imageA
       anchors.fill: parent
-      fillMode: root.framingFill ? Image.PreserveAspectCrop : Image.PreserveAspectFit
-      asynchronous: true
+      fill: root.framingFill
+      box: snap.box
       cache: false
-      sourceSize.width: 960
       visible: snap.front === 0
       onStatusChanged: if (status === Image.Ready && snap.front !== 0) snap.front = 0
     }
 
-    Image {
+    Picture {
       id: imageB
       anchors.fill: parent
-      fillMode: root.framingFill ? Image.PreserveAspectCrop : Image.PreserveAspectFit
-      asynchronous: true
+      fill: root.framingFill
+      box: snap.box
       cache: false
-      sourceSize.width: 960
       visible: snap.front === 1
       onStatusChanged: if (status === Image.Ready && snap.front !== 1) snap.front = 1
     }
@@ -1603,12 +1770,10 @@ Panel {
                   color: root.surface
                   clip: true
 
-                  Image {
+                  Picture {
                     anchors.fill: parent
                     source: recordingRow.modelData.thumb ? "file://" + recordingRow.modelData.thumb : ""
-                    fillMode: Image.PreserveAspectCrop
-                    asynchronous: true
-                    sourceSize.width: 192
+                    box: 192
                   }
                 }
 
@@ -1962,14 +2127,12 @@ Panel {
                     color: root.surface
                     clip: true
 
-                    Image {
+                    Picture {
                       anchors.fill: parent
                       // Only a plain "<id>.jpg" inside the alert folder, as the helper writes.
                       source: /^[A-Za-z0-9_-]{1,64}\.jpg$/.test(alertRow.modelData.image || "")
                               ? "file://" + root.runtimeDir + "/alerts/" + alertRow.modelData.image : ""
-                      fillMode: Image.PreserveAspectCrop
-                      asynchronous: true
-                      sourceSize.width: 192
+                      box: 192
                     }
                   }
 
@@ -2196,10 +2359,19 @@ Panel {
                   border.color: alert ? root.urgent : Commons.Color.accent
 
                   readonly property bool hiddenTile: root.isHidden(modelData)
+                  // On screen, or within half a panel of it. The sum only
+                  // names what moves a tile, so that this is worked out
+                  // again when any of it changes.
+                  readonly property bool inView: {
+                    var moved = bodyScroll.contentY + bodyScroll.height + bodyScroll.contentHeight + y + height
+                    var top = tile.mapToItem(bodyScroll, 0, 0).y + moved * 0
+                    return top + height > -bodyScroll.height / 2 && top < bodyScroll.height * 1.5
+                  }
 
                   Snapshot {
                     anchors.fill: parent
                     anchors.margins: tile.border.width
+                    active: tile.inView
                     url: root.snapshotUrl(tile.modelData.uid)
                     opacity: (tile.modelData.online ? 1 : 0.3) * (tile.hiddenTile ? 0.4 : 1)
                   }

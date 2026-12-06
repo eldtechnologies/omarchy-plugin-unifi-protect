@@ -3,6 +3,111 @@
 All notable changes to this plugin. The version is set in `manifest.json`;
 `eld-unifi-protect --version` reads it from there.
 
+## 0.7.3 — 2026-12-06
+
+A security review of the whole plugin, after the marketplace's review of
+0.7.2, and a second review of these changes themselves. Everything here
+came out of the two.
+
+### Security
+
+- **The timeline's queue is itself bounded.** 0.7.2 counted requests
+  beside a queue that had no limit, and a clip dropped as superseded gave
+  its place back while still sitting in that queue. Each console now has
+  its own workers and its own queue for each kind of request, and that
+  queue is the thing counted: a request is refused when it is full, and a
+  superseded clip is taken out of it.
+- **A clip nobody will watch is stopped, also once its export has begun**
+  (from the moment the request is sent), when its camera's playhead has
+  gone to another stretch. A clip to play gets time in step with its
+  length: five times it, two minutes at least and a quarter of an hour at
+  most, where it had the quarter of an hour whatever it was. (A save
+  keeps six times its length, between a quarter of an hour and an hour.)
+  A save can be cancelled from the timeline (click "Saving…"), and one
+  console's save no longer waits for another's.
+- **One slow console no longer holds up the others:** timeline requests,
+  snapshot rounds and the wall's start-up each run console by console,
+  and a console's cameras are only begun within a time. The timeline
+  asks for its lanes per console and not again while the last answer is
+  awaited; a request the helper has not answered in its time is given up
+  on, and withdrawn from the helper.
+- **Pictures cannot be made to cost gigabytes.** A narrow picture (say
+  32 x 4000) passed the size check and was then scaled up to the tile's
+  width in the shell, keeping its shape: hundreds of megabytes from a few
+  hundred bytes. Pictures narrower than 1:5, or under 64 pixels a side,
+  are refused, and so is every kind of JPEG but the sequential ones
+  cameras send, with all components in one scan (other kinds make the
+  decoder hold the whole picture whatever size it is shown at). The panel, wall and timeline
+  decode every picture within a fixed box and never enlarge it, and the
+  camera grid's tiles hold no picture while scrolled out of view.
+- **A clip must have the shape of a movie, and is played only as one.**
+  A file that only began like an MP4 was accepted, and mpv, deciding for
+  itself what a file is, would open such a file as an archive and play
+  what a playlist inside it named. A clip is now kept only if it is MP4
+  boxes from end to end with a movie box among them; mpv is told to read
+  clips with FFmpeg's demuxers only; and a clip written where other
+  players may open it (a save, or `-o`) must first open as a movie with a
+  video stream in FFmpeg (`ffprobe`, which saving now needs).
+- **Every place a file is written at your request follows the rules for
+  saved clips:** `clip -o` and `snapshot -o` go to a folder of your own
+  that nobody else can write in, and that folder has to exist. Nothing is
+  made or looked up on the way to a folder before the folder above has
+  been checked; a link there is followed only if it is yours or root's,
+  and the path told is the real one. (`-o` into `/tmp` or another shared
+  folder is now refused.) A saved clip does not replace a file that is
+  there, also when another window saved the same moment meanwhile (the
+  file is given its name only if nothing has it; on a drive without hard
+  links, such as FAT, the name is looked for first and then taken).
+- **A camera named on a command line** must be a configured console's id
+  and what a camera id can be before it reaches a request or a file name
+  (`snapshot "nvr_../x"` wrote outside the snapshots folder).
+- **The runtime directory keeps room for the rest of the session.**
+  Pictures and clips are written there only while an eighth of it stays
+  free (at least 64 MB, at most 512 MB), asked of the filesystem at each
+  write, so it holds across helper processes and for files still
+  arriving. Room for a panel clip is made before it is fetched; one clip
+  is at most 300 MB; timeline stills have a budget together. `doctor`
+  says when there is no room.
+- **A sign-in that gave no session is held back,** whatever the reason,
+  for every helper: a wrong password or a two-factor account until you
+  sign in again, any other answer for ten minutes, a console that did not
+  answer for one. Before, only a wrong password and rate limiting were
+  remembered, and an open timeline sent the password again each minute.
+  The failure is kept by the process and, if the runtime directory is
+  full, on disk instead.
+- **The panel reads no file whole.** The helper's state files are read
+  only up to a limit (their size is asked first), within five seconds;
+  what a command prints for the panel has an end (4 MiB), and so has each
+  answer to the timeline (2 MiB).
+- **Every tool the helper runs for its result** (ImageMagick, ffmpeg,
+  ffprobe, secret-tool, hyprctl) runs within a time that also covers what
+  it starts, with a cap on output kept. A request's budget of 90 seconds
+  now holds across its retries, connecting included, where a second try
+  could run it to 130.
+- **Live view stops when the session locks,** in the panel, the wall and
+  the timeline, within a few seconds (Hyprland is asked every three).
+  The pop-out players are mpv windows of their own and are not stopped.
+- **A player is not left knocking on a relay that is gone,** whose port
+  another user could then listen on: the pop-out player is ended within
+  a few seconds of its relay stopping, and the wall and timeline ask the
+  helper before they reconnect to an address they were given earlier,
+  after a failure and after the session was locked.
+- **New consoles get an id that says nothing** (ids are in command
+  lines), and the panel's setup sends the console's address and
+  certificate fingerprint on stdin. The buttons of at most eight
+  notifications are listened for at once; further ones are shown without
+  the button.
+- `SECURITY.md` now names every place a console's media is decoded inside
+  the shell process: the live view, the recordings view, pictures, and
+  the alert picture in Omarchy's own notification.
+
+### Changed
+
+- A videos folder, or a `UniFi Protect` folder in it, that is your own
+  link is followed, and the real folder is what you are told. (0.7.1
+  refused a `UniFi Protect` that was a link.)
+- Saving a clip and `clip -o` need `ffprobe` (part of ffmpeg).
+
 ## 0.7.2 — 2026-12-05
 
 ### Security
