@@ -3,6 +3,26 @@
 All notable changes to this plugin. The version is set in `manifest.json`;
 `eld-unifi-protect --version` reads it from there.
 
+## 0.7.2 — 2026-12-05
+
+### Security
+
+- **Saved clips, the place you are told:** the message after a save names
+  a path, and that path must keep meaning the file that was written. Every
+  folder on the way to the clips folder is now checked, from the root
+  down, and opened without following links: each must be yours or root's,
+  and not one where a group or anybody could rename what is in it. The
+  path shown is the real one, also when your videos folder is a link.
+- **Timeline requests waiting are bounded:** with a console slow to
+  export, moving about the timeline no longer piles up requests without
+  end. Clips the playhead has moved past are dropped from the queue at
+  once, the helper holds a limited number of requests of each kind and
+  answers one too many straight away, and the window keeps a limited
+  number unanswered.
+- **Demo mode's picture and clip commands have a time limit,** and only
+  the first kilobytes of what they say on failure are kept, so a stalled
+  one cannot hold up saving.
+
 ## 0.7.1 — 2026-12-04
 
 ### Fixed

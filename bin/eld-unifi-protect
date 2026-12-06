@@ -2422,6 +2422,50 @@ def demo_on():
     return os.path.exists(DEMO_FLAG)
 
 
+MEDIA_SAID_BYTES = 8 * 1024     # of what a media tool says when it fails
+MEDIA_SECONDS = 120             # a demo picture or clip is made in a few
+
+
+def run_media(command, what, timeout=MEDIA_SECONDS, pass_fds=()):
+    """Run ImageMagick or ffmpeg for demo mode, within a time and a size.
+
+    Its output is not wanted and what it says of a failure is kept only up
+    to a few kilobytes, the rest read and dropped; one that hangs is killed
+    when its time is up, so it does not hold up what waits for it.
+    """
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE, pass_fds=pass_fds)
+    except OSError as error:
+        raise ProtectError(f"{what} failed: {error.strerror or error}")
+    said = bytearray()
+
+    def listen():
+        try:
+            while True:
+                chunk = process.stderr.read(4096)
+                if not chunk:
+                    return
+                said.extend(chunk[:MEDIA_SAID_BYTES - len(said)])
+        except (OSError, ValueError):
+            pass    # closed under it: something the tool started still held the pipe
+
+    listener = threading.Thread(target=listen, daemon=True)
+    listener.start()
+    try:
+        code = process.wait(timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        raise ProtectError(f"{what} took too long and was stopped")
+    finally:
+        # Ended or killed, its end of the pipe is closed: the listener is done.
+        listener.join(5)
+        process.stderr.close()
+    if code:
+        raise ProtectError(f"{what} failed: {bytes(said).decode(errors='replace').strip()}")
+
+
 def demo_camera_id(slug):
     return hashlib.sha1(slug.encode()).hexdigest()[:24]
 
@@ -2488,9 +2532,9 @@ def build_demo_camera(slug, name):
                   "-gravity", "NorthWest", "-pointsize", "30",
                   "-fill", "#00000090", "-annotate", "+92+62", stamp,
                   "-fill", "white", "-annotate", "+90+60", stamp]
-    subprocess.run([magick, *render, "-quality", "88", snapshot], check=True, capture_output=True)
+    run_media([magick, *render, "-quality", "88", snapshot], "the demo picture")
     # A slow drift, so the 'live' view visibly moves; 60 s, looped by players.
-    subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-loop", "1", "-framerate", "15",
+    run_media([ffmpeg, "-y", "-loglevel", "error", "-loop", "1", "-framerate", "15",
                     "-i", snapshot, "-t", "60", "-vf",
                     "scale=1920:1080,zoompan=z='1.04+0.03*sin(on/90)':"
                     "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1280x720:fps=15,"
@@ -2498,8 +2542,7 @@ def build_demo_camera(slug, name):
                     # (limited-range) yuv420p, or show nothing at all.
                     "scale=out_range=tv,format=yuv420p",
                     "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                    os.path.join(DEMO_DIR, f"{camera_id}.mp4")],
-                   check=True, capture_output=True)
+               os.path.join(DEMO_DIR, f"{camera_id}.mp4")], "the demo clip")
     return camera_id
 
 
@@ -3455,12 +3498,10 @@ class DemoSession:
                 # Into the file already open, by its descriptor: ffmpeg is
                 # given no name in the folder to write to.
                 fd = new.file.fileno()
-                subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-i", os.path.join(DEMO_DIR, f"{camera_id}.mp4"),
-                                "-t", f"{min(end - start, 59):.1f}", "-c", "copy", "-f", "mp4",
-                                f"/proc/self/fd/{fd}"], check=True, capture_output=True, pass_fds=[fd])
+                run_media([ffmpeg, "-y", "-loglevel", "error", "-i", os.path.join(DEMO_DIR, f"{camera_id}.mp4"),
+                           "-t", f"{min(end - start, 59):.1f}", "-c", "copy", "-f", "mp4",
+                           f"/proc/self/fd/{fd}"], "the demo clip", timeout=60, pass_fds=[fd])
                 new.publish()
-        except subprocess.CalledProcessError as error:
-            raise ProtectError(f"demo clip failed: {error.stderr.decode(errors='replace').strip()}")
         except OSError as error:
             raise ProtectError(f"cannot save the clip: {error}")
 
@@ -3571,6 +3612,9 @@ TIMELINE_FETCH_ROOM = 32 * 1024 * 1024          # what must be free of that to s
 SAVED_CLIP_DEADLINE = 3600
 TIMELINE_CLIPS_KEEP = 80
 TIMELINE_CLIPS_MAX_BYTES = 500 * 1024 * 1024   # clips live in RAM (the runtime dir)
+# Requests running or waiting their turn, by kind. The window asks for a few
+# per camera shown; past this it is told to ask again in a moment.
+TIMELINE_WAITING = {"clip": 48, "save": 2, "other": 64}
 TIMELINE_SLOT = re.compile(r"[a-z]{1,8}")
 SAVED_CLIP_SECONDS = 600        # the longest stretch saved as one file
 SAVED_CLIP_MAX_BYTES = 2 * 1024 ** 3
@@ -3755,37 +3799,49 @@ def saved_clips_dir():
     Returns its path and an open descriptor of it; clips are written by
     the descriptor, so the folder that was checked is the one written to.
 
-    The videos folder may be anywhere the user dirs say. A folder someone
-    else owns, or a link to one, is refused, and so is one that a group
-    or anybody may write in: whoever can write there could swap what is
-    saved. That is every folder on a drive mounted without permissions
-    (umask=000 or 002): such a drive has to be mounted for its user alone.
-    The same goes for the folder above, where this one could be renamed
-    away and another put in its place.
+    The path returned is what the user is told, so it has to keep meaning
+    that folder. It is therefore the real path (the videos folder may be a
+    link to anywhere the user dirs say), and it is opened one folder at a
+    time from the root, never through a link: each folder on the way must
+    be the user's or root's, and not one where a group or anybody could
+    rename what is in it. Only the user and root can then put something
+    else under any part of that path.
+
+    The folder itself must be the user's own, not a link, and writable by
+    nobody else: whoever can write there could swap what is saved. That
+    is every folder on a drive mounted without permissions (umask=000 or
+    002): such a drive has to be mounted for its user alone.
     """
-    folder = os.path.join(videos_dir(), SAVED_CLIPS_FOLDER)
+    folder = os.path.join(os.path.realpath(videos_dir()), SAVED_CLIPS_FOLDER)
     try:
         os.makedirs(folder, mode=0o700, exist_ok=True)
-        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
-        if error.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise ProtectError(f"cannot save to {folder}: it is a link, or not your own folder")
         raise ProtectError(f"cannot save to {folder}: {error.strerror or error}")
+    me = os.getuid()
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
+        above = "/"
+        for part in [part for part in folder.split("/") if part]:
+            info = os.fstat(fd)
+            shared = info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not info.st_mode & stat.S_ISVTX
+            if info.st_uid not in (me, 0) or shared:
+                raise ProtectError(f"cannot save to {folder}: others may rename things in {above}, "
+                                   "a folder it is in, or that folder is someone else's")
+            try:
+                below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ProtectError(f"cannot save to {folder}: it is a link, or not your own folder")
+                raise ProtectError(f"cannot save to {folder}: {error.strerror or error}")
+            os.close(fd)
+            fd = below
+            above = os.path.join(above, part)
         info = os.fstat(fd)
-        if info.st_uid != os.getuid():
+        if info.st_uid != me:
             raise ProtectError(f"cannot save to {folder}: it is a link, or not your own folder")
         if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             raise ProtectError(f"cannot save to {folder}: others may write there; make it yours alone "
                                "(chmod go-w; a drive without permissions must be mounted for you alone)")
-        try:
-            above = os.stat(os.path.dirname(folder))
-        except OSError as error:
-            raise ProtectError(f"cannot save to {folder}: {error.strerror or error}")
-        shared = above.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not above.st_mode & stat.S_ISVTX
-        if above.st_uid not in (os.getuid(), 0) or shared:
-            raise ProtectError(f"cannot save to {folder}: others may rename things in the folder it is in, "
-                               "or it is someone else's")
     except BaseException:
         os.close(fd)
         raise
@@ -3886,6 +3942,8 @@ class TimelineServer:
         self.stills = {}        # (uid, slot) -> paths, oldest first
         self.counter = 0
         self.serial = 0
+        self.waiting = {kind: 0 for kind in TIMELINE_WAITING}   # requests running or queued
+        self.queued_clips = []  # (serial, future, request id) of clips not yet begun
 
     @staticmethod
     def stamp():
@@ -4142,7 +4200,7 @@ class TimelineServer:
         others = ThreadPoolExecutor(max_workers=4)
         # A save runs for minutes, one at a time: not in the stills' way.
         saves = ThreadPoolExecutor(max_workers=1)
-        pools = {"clip": clips, "save": saves}
+        pools = {"clip": clips, "save": saves, "other": others}
         try:
             for line in lines:
                 if len(line) > 64 * 1024:
@@ -4153,11 +4211,65 @@ class TimelineServer:
                     continue
                 if isinstance(request, dict):
                     self.note_serial(request)
+                    self.drop_superseded()
                     op = request.get("op")
-                    pools.get(op if isinstance(op, str) else "", others).submit(self.handle, request)
+                    kind = op if op in ("clip", "save") else "other"
+                    self.enqueue(pools[kind], kind, request)
         finally:
             for pool in (clips, others, saves):
                 pool.shutdown(wait=wait, cancel_futures=not wait)
+
+    def enqueue(self, pool, kind, request):
+        """Hand a request to its workers, unless too many already wait.
+
+        What waits is bounded: a console slow to export, and a window that
+        keeps asking as the user moves about, must not pile up requests
+        without end. One too many is answered at once (busy), and the
+        window asks again in a moment.
+        """
+        with self.lock:
+            full = self.waiting[kind] >= TIMELINE_WAITING[kind]
+            if not full:
+                self.waiting[kind] += 1
+        if full:
+            self.reply(request.get("id"), ok=False, busy=True,
+                       error="too many requests are waiting; try again in a moment")
+            return
+        future = pool.submit(self.run, kind, request)
+        if kind == "clip":
+            serial = request.get("serial")
+            if isinstance(serial, int) and not isinstance(serial, bool):
+                with self.lock:
+                    self.queued_clips.append((serial, future, request.get("id")))
+
+    def run(self, kind, request):
+        try:
+            self.handle(request)
+        finally:
+            with self.lock:
+                self.waiting[kind] -= 1
+
+    def drop_superseded(self):
+        """Answer the clips still waiting that the playhead has moved past.
+
+        They would be skipped when their turn came; behind slow exports
+        that turn is far off, and meanwhile they would take up the queue.
+        """
+        dropped = []
+        with self.lock:
+            kept = []
+            for serial, future, request_id in self.queued_clips:
+                if future.done() or future.running():
+                    continue
+                # Not begun, and cancelled before it can be: it never runs.
+                if serial < self.serial and future.cancel():
+                    self.waiting["clip"] -= 1
+                    dropped.append(request_id)
+                else:
+                    kept.append((serial, future, request_id))
+            self.queued_clips = kept
+        for request_id in dropped:
+            self.reply(request_id, ok=False, superseded=True, error="superseded")
 
     def cleanup(self):
         shutil.rmtree(self.folder, ignore_errors=True)
