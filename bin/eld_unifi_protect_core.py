@@ -10,7 +10,6 @@ authenticated with a console API key (X-API-KEY).
 """
 
 import argparse
-import atexit
 import base64
 import collections
 import errno
@@ -461,6 +460,9 @@ def load_config(keys=True, demo=True, api_keys=True):
         return config
     if api_keys:
         resolve_keys(config)
+    else:
+        for console in config["consoles"]:
+            console.pop("apiKey", None)
     return config
 
 
@@ -596,7 +598,8 @@ class _DeadlineWatchdog:
                 self._cond.notify()
 
     def disarm(self, conn):
-        conn._deadline_token = 0
+        with self._cond:
+            conn._deadline_token = 0
 
     def _run(self):
         while True:
@@ -615,9 +618,10 @@ class _DeadlineWatchdog:
                 heapq.heappop(self._heap)
                 if conn._deadline_token == token:
                     conn._deadline_token = 0
+                    conn._expired = True
                     expired = conn
             if expired is not None:
-                expired._expire()
+                expired._shutdown_socket()
 
 
 _WATCHDOG = _DeadlineWatchdog()
@@ -671,19 +675,22 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
         self._armed = False
         _WATCHDOG.disarm(self)
 
-    def _expire(self):
+    def _shutdown_socket(self):
         # The raw socket: http.client hands it to the response and drops
         # its own reference while the body is still being read.
         # socket.socket.shutdown, not SSLSocket.shutdown: the latter drops the
         # TLS layer first, after which reads would take plaintext straight
         # from TCP. This way the next read fails inside TLS.
-        # Before there is a socket, it is remembered: connect() then fails.
-        self._expired = True
         if self._raw is not None:
             try:
                 socket.socket.shutdown(self._raw, socket.SHUT_RDWR)
             except OSError:
                 pass
+
+    def _expire(self):
+        # Before there is a socket, it is remembered: connect() then fails.
+        self._expired = True
+        self._shutdown_socket()
 
     def cut(self):
         """End it now, from another thread: the read under way fails."""
@@ -724,7 +731,9 @@ class _ConnPool:
         self.pin = pin
         self._q = queue.LifoQueue(maxsize=maxsize)
 
-    def acquire(self, timeout, deadline):
+    def acquire(self, timeout, deadline, reusable=True):
+        if not reusable:
+            return PinnedHTTPSConnection(self.host, self.port, self.pin, timeout, deadline), False
         now = time.monotonic()
         while True:
             try:
@@ -1131,6 +1140,9 @@ def loopback_peer_uid(peer, local):
     return None
 
 
+_RTSP_HEADER_END = re.compile(rb"\r?\n\r?\n")
+
+
 def rtsp_line_ok(line):
     """No bare CR or NUL: the far side may split lines differently."""
     return "\r" not in line and "\0" not in line
@@ -1350,9 +1362,16 @@ class RelaySession:
                             break
                         pos += flen
                     if pos > 0:
-                        writer.write(memoryview(buf)[:pos])
+                        if pos == end:
+                            # Hand off the whole bytearray and rebind `buf` so we never
+                            # resize a buffer with a live memoryview export in transport.
+                            out = buf
+                            buf = bytearray()
+                        else:
+                            out = bytes(memoryview(buf)[:pos])
+                            del buf[:pos]
+                        writer.write(out)
                         await writer.drain()
-                        del buf[:pos]
                         continue
                     # Need more bytes to finish the leading `$` frame.
                     chunk = await reader.read(65536)
@@ -1361,14 +1380,11 @@ class RelaySession:
                     buf.extend(chunk)
                     continue
 
-                # Text RTSP response: accumulate until `\r\n\r\n` (or `\n\n`).
+                # Text RTSP response: accumulate until the earliest empty-line boundary.
                 while True:
-                    sep = buf.find(b"\r\n\r\n")
-                    sep_len = 4
-                    if sep == -1:
-                        sep = buf.find(b"\n\n")
-                        sep_len = 2
-                    if sep != -1:
+                    match = _RTSP_HEADER_END.search(buf)
+                    if match is not None:
+                        sep, sep_end = match.start(), match.end()
                         break
                     if len(buf) > 65536:
                         return
@@ -1378,7 +1394,7 @@ class RelaySession:
                     buf.extend(chunk)
 
                 head_raw = bytes(buf[:sep]).decode("latin-1")
-                del buf[:sep + sep_len]
+                del buf[:sep_end]
                 lines = head_raw.split("\n")
                 start = lines[0].rstrip("\r")
                 if not rtsp_line_ok(start):
@@ -1529,7 +1545,7 @@ class Relay:
     async def _serve(self):
         write_json(RELAY_INFO, {"pid": os.getpid(), "started": process_start_time(os.getpid()),
                                 "port": self.port, "token": self.token})
-        server = await asyncio.start_server(self.handle, sock=self.server, limit=512 * 1024)
+        server = await asyncio.start_server(self.handle, sock=self.server)
         reaper = asyncio.create_task(self.reap_when_idle())
         async with server:
             await server.serve_forever()
@@ -2682,9 +2698,9 @@ class AlertListener:
             if plugin_gone():
                 return  # the plugin was uninstalled
             now_mono = time.monotonic()
-        if now_mono - self._last_refresh >= 1.0:
-            self.refresh()
-            self._last_refresh = now_mono
+            if now_mono - self._last_refresh >= 1.0:
+                self.refresh()
+                self._last_refresh = now_mono
             if not self.armed:
                 self.status = {}
                 self.save()
@@ -2938,15 +2954,6 @@ class DemoProtect:
 
     def __init__(self, console):
         self.console = console
-
-    def close(self):
-        pass
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.close()
         self.host = console["host"]
 
     def close(self):
@@ -3219,7 +3226,7 @@ class Protect:
             payload = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
         for attempt in range(2):
-            conn, reused = self._pool.acquire(self.timeout, deadline)
+            conn, reused = self._pool.acquire(self.timeout, deadline, reusable=(method == "GET"))
             response = None
             try:
                 conn.request(method, url, body=payload, headers=headers)
@@ -3232,8 +3239,9 @@ class Protect:
                 conn.finish()
                 raise
             except (OSError, http.client.HTTPException) as error:
+                expired = conn._expired
                 conn.finish()
-                if reused and method == "GET" and attempt == 0:
+                if reused and method == "GET" and attempt == 0 and not expired:
                     continue
                 # Exception text can quote the console (a bad status line).
                 raise ProtectError(f"cannot reach {self.host}: {clean_text(str(error), 'no answer', 200)}")
@@ -3488,8 +3496,13 @@ def logout_session(console, session, config=None):
     """Sign one session out on the console; True if the console confirmed."""
     try:
         client = ProtectSession(console, config, fresh=True)
-        client.session = session
-        return client.logout()
+        try:
+            client.session = session
+            return client.logout()
+        finally:
+            close = getattr(client, "close", None)
+            if close:
+                close()
     except ProtectError:
         return False
 
@@ -3719,17 +3732,19 @@ class Stop:
     def __init__(self):
         self.wanted = False
         self.why = None
-        self.conns = []
+        self.conns = set()
         self.lock = threading.Lock()
 
     def watch(self, conn):
         with self.lock:
-            # Those done with stay harmless to cut; a request makes a
-            # limited number (an index: one per camera, and the list).
-            self.conns.append(conn)
+            self.conns.add(conn)
             wanted = self.wanted
         if wanted:
             conn.cut()
+
+    def unwatch(self, conn):
+        with self.lock:
+            self.conns.discard(conn)
 
     def now(self, why="cancelled"):
         with self.lock:
@@ -3897,23 +3912,29 @@ class ProtectSession:
         if stop is None:
             stop = getattr(WORK, "stop", None)      # the request this thread works on
         for attempt in range(2):
-            conn, reused = self._pool.acquire(timeout or self.timeout, deadline)
+            conn, reused = self._pool.acquire(timeout or self.timeout, deadline, reusable=(method == "GET"))
             if stop:
                 # Before anything is sent: a stop reaches the request while it
                 # connects and while it waits for the console's first byte.
                 stop.watch(conn)
                 if stop.wanted:
+                    stop.unwatch(conn)
                     conn.finish()
                     raise Stopped()
             try:
                 conn.request(method, url, body=payload, headers=headers)
                 return conn, conn.getresponse()
             except ProtectError:
+                if stop:
+                    stop.unwatch(conn)
                 conn.finish()
                 raise
             except (OSError, http.client.HTTPException) as error:
+                expired = conn._expired
+                if stop:
+                    stop.unwatch(conn)
                 conn.finish()
-                if reused and method == "GET" and attempt == 0 and not (stop and stop.wanted):
+                if reused and method == "GET" and attempt == 0 and not expired and not (stop and stop.wanted):
                     continue
                 # Exception text can quote the console (a bad status line).
                 raise ProtectError(f"cannot reach {self.host}: {clean_text(str(error), 'no answer', 200)}")
@@ -4050,11 +4071,14 @@ class ProtectSession:
             headers = {"Cookie": f"TOKEN={session['token']}", "Accept": "*/*"}
             if session.get("csrf"):
                 headers["X-CSRF-Token"] = session["csrf"]
+            active_stop = getattr(WORK, "stop", None) if stop is None else stop
             conn, response = self._send("GET", PRIVATE_API + path, params=params,
                                         headers=headers, timeout=timeout, deadline=left(), stop=stop)
             if response.status == 401 and attempt == 0 and not fresh:
                 # A saved session the console no longer knows: once more,
                 # signed in anew.
+                if active_stop:
+                    active_stop.unwatch(conn)
                 conn.finish()
                 self.dead_tokens.add(session.get("token"))   # never "theirs" again
                 with self.lock:
@@ -4068,6 +4092,8 @@ class ProtectSession:
                 detail = clean_text(read_body(response, 64 * 1024)[:200].decode(errors="replace"), "", 200)
             except (ProtectError, OSError, http.client.HTTPException):
                 detail = ""
+            if active_stop:
+                active_stop.unwatch(conn)
             conn.finish()
             if response.status == 401:
                 # The session it gave a moment ago, turned down: signing in
@@ -4087,6 +4113,7 @@ class ProtectSession:
         raise ProtectError("the console keeps refusing the session")
 
     def get(self, path, params=None, limit=JSON_MAX_BYTES):
+        stop = getattr(WORK, "stop", None)
         conn, response = self.open(path, params)
         ok = False
         try:
@@ -4094,7 +4121,9 @@ class ProtectSession:
             ok = True
             return data
         finally:
-            if ok:
+            if stop:
+                stop.unwatch(conn)
+            if ok and not (stop and stop.wanted):
                 self._pool.release(conn, response)
             else:
                 conn.finish()
@@ -4203,7 +4232,7 @@ class ProtectSession:
                 raise Stopped()
             raise
         written = 0
-        pending_check = 0
+        room_credit = 0
         check_step = 1 << 20
         try:
             with NewFile(path, dir_fd, others) as new:
@@ -4220,23 +4249,19 @@ class ProtectSession:
                     written += n
                     if written > (limit or CLIP_MAX_BYTES):
                         raise ClipTooLarge("the clip is too large to keep in memory; try a lower quality")
-                    pending_check += n
-                    if pending_check >= check_step:
-                        if spend:
-                            spend(pending_check)
-                        if dir_fd is None:
-                            runtime_room(pending_check)
-                        pending_check = 0
+                    if spend:
+                        spend(n)
+                    if dir_fd is None:
+                        if n > room_credit:
+                            ask = max(n, check_step)
+                            runtime_room(ask)
+                            room_credit = ask
+                        room_credit -= n
                     try:
                         out.write(chunk)
                     except OSError as error:
                         # Ours, not the console's: a full disk, say.
                         raise ProtectError(f"cannot write the clip: {error.strerror or error}")
-                if pending_check:
-                    if spend:
-                        spend(pending_check)
-                    if dir_fd is None:
-                        runtime_room(pending_check)
                 if response.length:
                     raise ProtectError("the console stopped sending the clip partway; try again")
                 # Anything but a whole MP4 is an error page, or worse.
@@ -4264,6 +4289,8 @@ class ProtectSession:
                 raise ProtectError("the console stopped sending the clip partway; try again")
             raise ProtectError(f"cannot save the clip: {error}")
         finally:
+            if stop is not None:
+                stop.unwatch(conn)
             conn.finish()
 
 
@@ -4443,7 +4470,13 @@ def fetch_clip(config, uid, start, end, quality):
         # Room first: what is kept and what arrives stay within the cap
         # together, not only once the new clip is whole.
         prune_clips(room=CLIP_MAX_BYTES)
-        ProtectSession(console, config).export(camera_id, clip_start, clip_end, quality, path)
+        session = ProtectSession(console, config)
+        try:
+            session.export(camera_id, clip_start, clip_end, quality, path)
+        finally:
+            close = getattr(session, "close", None)
+            if close:
+                close()
     prune_clips(keep_path=path)
     return {"path": path, "start": clip_start, "end": clip_end}
 
@@ -4509,6 +4542,7 @@ def timeline_index(config, uids, hours=TIMELINE_HOURS, session_for=None, events=
     the whole of it ends within that and one request more.
     """
     begin_by = time.monotonic() + (TIMELINE_INDEX_SECONDS if seconds is None else seconds)
+    owned_sessions = session_for is None
     session_for = session_for or (lambda console: ProtectSession(console, config))
     now = time.time()
     by_console = {}
@@ -4525,6 +4559,7 @@ def timeline_index(config, uids, hours=TIMELINE_HOURS, session_for=None, events=
         console, wanted = entry
         if not has_login(console):
             return {uid: {"needsLogin": True, "console": console["id"], "events": []} for uid, _ in wanted}
+        session = None
         try:
             session = session_for(console)
             modes = session.recording_modes()
@@ -4549,6 +4584,11 @@ def timeline_index(config, uids, hours=TIMELINE_HOURS, session_for=None, events=
         except ProtectError as error:
             return {uid: {"error": str(error), "console": console["id"], "events": []}
                     for uid, _ in wanted}
+        finally:
+            if owned_sessions and session is not None:
+                close = getattr(session, "close", None)
+                if close:
+                    close()
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         for result in pool.map(one_console, by_console.values()):
@@ -5101,10 +5141,16 @@ class TimelineServer:
                 waited = time.monotonic() - (since if since is not None else made)
                 failed = (not getattr(session, "login_rejected", False)
                           and waited > max(self.SESSION_RETRY, getattr(session, "login_wait", 0)))
+            replaced = None
             if session is None or failed:
+                replaced = session
                 session = ProtectSession(console, self.config)
                 self.sessions[console_id] = (session, time.monotonic())
-            return console, session
+        if replaced is not None:
+            close = getattr(replaced, "close", None)
+            if close:
+                close()
+        return console, session
 
     def refresh_config(self):
         """Follow the config file and demo mode as they change under the window.
@@ -5625,7 +5671,7 @@ class TimelineServer:
         with self.lock:
             sessions = list(self.sessions.values())
             self.sessions.clear()
-        for session in sessions:
+        for session, _ in sessions:
             close = getattr(session, "close", None)
             if close is not None:
                 try:
@@ -5835,8 +5881,9 @@ def apply_prefs(cameras, prefs):
         camera["hidden"] = camera_key(camera) in hidden
         camera["favorite"] = bool(favorite) and camera_key(camera) == favorite
         camera["alerts"] = list(prefs.get("alerts", {}).get(camera_key(camera), []))
-    # The favourite leads the grid and the keyboard order.
-    cameras.sort(key=lambda c: not c["favorite"])
+    # The favourite leads the grid and the keyboard order; others return to
+    # stable alphabetical order when a favourite is cleared.
+    cameras.sort(key=lambda c: (not c["favorite"], c.get("consoleName", "").lower(), c.get("name", "").lower()))
     return cameras
 
 
@@ -6089,7 +6136,6 @@ def reapply_prefs_to_state():
     state["hideOffline"] = prefs["hideOffline"]
     state["alertNotify"] = prefs["notify"]
     state["cameras"] = demo_arming(apply_prefs(cameras, prefs))
-    state["updatedAt"] = int(time.time())
     write_json(STATE_PATH, state)
     return state
 
@@ -6248,7 +6294,12 @@ def verify_console(config, host, pin, key):
     """Prove the key works against the pinned console; (info, cameras)."""
     probe = {"id": "probe", "name": host, "host": host, "apiKey": key, "certSha256": pin}
     client = Protect(probe, config)
-    return client.info() or {}, client.cameras()
+    try:
+        return client.info() or {}, client.cameras()
+    finally:
+        close = getattr(client, "close", None)
+        if close:
+            close()
 
 
 def default_console_name(config, existing):
@@ -6642,6 +6693,9 @@ def cmd_login(args):
                 console.pop(field, None)
             console.update(previous)
             trial.logout()     # signed in but not allowed to list: sign out
+        close = getattr(trial, "close", None)
+        if close:
+            close()
     # It works: keep it, as one step a stop signal cannot cut in half. The
     # config and password first, then the session, then the old session
     # signed out on the console.
@@ -6820,7 +6874,12 @@ def cmd_cameras(args):
 
 def cmd_snapshot(args):
     client, camera_id = resolve_camera(require_config(), args.camera)
-    data = client.snapshot(camera_id, high_quality=args.high)
+    try:
+        data = client.snapshot(camera_id, high_quality=args.high)
+    finally:
+        close = getattr(client, "close", None)
+        if close:
+            close()
     if args.output:
         print(write_private(args.output, data=data))
         return
@@ -6839,7 +6898,7 @@ def cmd_watch(args):
     parent = os.getppid()
     interval = min(3600.0, max(1.0, args.interval)) if math.isfinite(args.interval) else 3.0
     index = load_index()
-    last_poll = 0.0
+    last_poll = None
     cameras = previous_state().get("cameras", [])
     config = None
     config_stamp = object()
@@ -6847,7 +6906,9 @@ def cmd_watch(args):
 
     def close_clients():
         for client in clients.values():
-            client.close()
+            close = getattr(client, "close", None)
+            if close:
+                close()
         clients.clear()
 
     try:
@@ -6856,21 +6917,34 @@ def cmd_watch(args):
             try:
                 demo = demo_on()
                 try:
-                    mtime = None if demo else os.stat(CONFIG_PATH).st_mtime_ns
+                    st = None if demo else os.stat(CONFIG_PATH)
+                    file_sig = None if st is None else (st.st_mtime_ns, st.st_ino, st.st_size)
                 except OSError:
-                    mtime = None
-                stamp = (demo, mtime)
+                    file_sig = None
+                stamp = (demo, file_sig)
                 if stamp != config_stamp:
                     close_clients()
+                    _key_cache.clear()
                     config = load_config()
-                    config_stamp = stamp
+                    all_ready = True
                     if config is not None:
-                        clients = {c["id"]: Protect(c, config) for c in config["consoles"]}
+                        for c in config["consoles"]:
+                            if c.get("keyError"):
+                                all_ready = False
+                                continue
+                            try:
+                                clients[c["id"]] = Protect(c, config)
+                            except ProtectError:
+                                all_ready = False
+                    # Only freeze config_stamp when every console initialized cleanly;
+                    # a transiently locked keyring will be retried on subsequent rounds.
+                    if config is None or all_ready:
+                        config_stamp = stamp
                 if config is None:
                     poll_cameras()
                     time.sleep(10)
                     continue
-                if started - last_poll > 60 or not cameras:
+                if last_poll is None or started - last_poll > 60 or not cameras:
                     cameras = poll_cameras(config).get("cameras", [])
                     last_poll = started
                 refresh_snapshots(config, cameras, index, clients=clients)
@@ -6886,30 +6960,56 @@ def cmd_stream(args):
     try:
         print(client.stream_url(camera_id, args.quality))
     finally:
-        client.close()
+        close = getattr(client, "close", None)
+        if close:
+            close()
 
 
 def cmd_streams(args):
     """Resolve multiple camera stream URLs in one invocation (JSON {uid: url})."""
     config = require_config()
+    by_id = {c["id"]: c for c in config["consoles"]}
+    wanted = []
     clients = {}
     out = {}
     try:
-        for uid in args.cameras:
-            try:
-                console_id, _, camera_id = uid.partition("_")
-                client = clients.get(console_id)
-                if client is None:
-                    console = next((c for c in config["consoles"] if c["id"] == console_id), None)
-                    if console is None or not CAMERA_ID.fullmatch(camera_id):
-                        continue
-                    client = clients[console_id] = Protect(console, config)
-                out[uid] = client.stream_url(camera_id, args.quality)
-            except ProtectError:
+        for uid in dict.fromkeys(args.cameras):
+            console_id, sep, camera_id = str(uid).partition("_")
+            if not sep or not CAMERA_ID.fullmatch(camera_id):
                 continue
+            console = by_id.get(console_id)
+            if console is None:
+                continue
+            if console_id not in clients:
+                try:
+                    clients[console_id] = Protect(console, config)
+                except ProtectError:
+                    continue
+            wanted.append({"uid": uid, "console": console_id, "id": camera_id})
+
+        def resolve_one(item):
+            try:
+                return clients[item["console"]].stream_url(item["id"], args.quality)
+            except ProtectError:
+                return None
+
+        budget = min(WALL_RESOLVE, 20)
+        for item, url in each_console(wanted, resolve_one, 2, budget):
+            if url:
+                out[item["uid"]] = url
+        # Renew the relay lease at the end of the batch so every returned URL
+        # shares a fresh lease even if one console took several seconds.
+        if any(isinstance(u, str) and u.startswith("rtsp://") for u in out.values()):
+            try:
+                with RELAY_START_LOCK, relay_guard():
+                    _ensure_relay()
+            except (ProtectError, OSError):
+                pass
     finally:
         for client in clients.values():
-            client.close()
+            close = getattr(client, "close", None)
+            if close:
+                close()
     print(json.dumps(out))
 
 
@@ -7044,7 +7144,12 @@ def play_live(player, command, title, url):
 
 def cmd_live(args):
     client, camera_id = resolve_camera(require_config(), args.camera)
-    url = client.stream_url(camera_id, args.quality)
+    try:
+        url = client.stream_url(camera_id, args.quality)
+    finally:
+        close = getattr(client, "close", None)
+        if close:
+            close()
     player = shutil.which("mpv")
     if not player:
         raise ProtectError("mpv is not installed: omarchy pkg add mpv")
@@ -7095,17 +7200,28 @@ def cmd_doctor(args):
             continue
         try:
             client = Protect(console, config)
-            info = client.info() or {}
-            report(True, "API key accepted", "Protect " + str(info.get("applicationVersion", "?")))
-            cameras = client.cameras()
-            online = sum(1 for c in cameras if c.get("state") == "CONNECTED")
-            report(True, "cameras", f"{online}/{len(cameras)} online")
+            try:
+                info = client.info() or {}
+                report(True, "API key accepted", "Protect " + str(info.get("applicationVersion", "?")))
+                cameras = client.cameras()
+                online = sum(1 for c in cameras if c.get("state") == "CONNECTED")
+                report(True, "cameras", f"{online}/{len(cameras)} online")
+            finally:
+                close = getattr(client, "close", None)
+                if close:
+                    close()
         except ProtectError as error:
             report(False, "API", str(error))
         if console.get("loginUser"):
             try:
                 now = time.time()
-                ProtectSession(console, config).events(None, now - 3600, now, limit=1)
+                session = ProtectSession(console, config)
+                try:
+                    session.events(None, now - 3600, now, limit=1)
+                finally:
+                    close = getattr(session, "close", None)
+                    if close:
+                        close()
                 report(True, "recordings login", console["loginUser"])
             except (ProtectError, KeyringUnavailable) as error:
                 report(False, "recordings login", str(error))
@@ -7366,7 +7482,13 @@ def open_wall(args, timeline):
         except Exception:      # one console's nonsense must not stop the wall
             return dict(camera, error="console sent something unexpected")
 
-    resolved = {camera["uid"]: tile for camera, tile in each_console(cameras, resolve, 2, WALL_RESOLVE)}
+    try:
+        resolved = {camera["uid"]: tile for camera, tile in each_console(cameras, resolve, 2, WALL_RESOLVE)}
+    finally:
+        for client in clients.values():
+            close = getattr(client, "close", None)
+            if close:
+                close()
     tiles = [resolved.get(camera["uid"]) or dict(camera, error="the console was too slow to answer")
              for camera in cameras]
 
@@ -7525,7 +7647,8 @@ class _VersionAction(argparse.Action):
         super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
 
     def __call__(self, parser, namespace, values, option_string=None):
-        parser.exit(0, f"{parser.prog} {plugin_version()}\n")
+        parser._print_message(f"{parser.prog} {plugin_version()}\n", sys.stdout)
+        parser.exit(0)
 
 
 def main():

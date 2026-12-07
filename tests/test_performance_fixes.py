@@ -1,0 +1,402 @@
+"""Regression tests for backend performance optimizations and review fixes."""
+
+import asyncio
+import io
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from helpers import ROOT, helper as h
+
+
+class LauncherTests(unittest.TestCase):
+    def test_version_prints_to_stdout_not_stderr(self):
+        proc = subprocess.run(
+            [str(ROOT / "bin" / "eld-unifi-protect"), "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(proc.stdout.strip(), f"eld-unifi-protect {h.plugin_version()}")
+
+
+class DemoProtectTests(unittest.TestCase):
+    def test_demo_protect_sets_host_and_closes(self):
+        console = {"id": "demo", "name": "Demo", "host": "demo.local", "demo": True}
+        with h.DemoProtect(console) as client:
+            self.assertEqual(client.host, "demo.local")
+            self.assertEqual(client.console, console)
+
+
+class AlertListenerRunTests(unittest.TestCase):
+    def test_run_does_not_busy_loop_and_exits_when_unarmed(self):
+        listener = h.AlertListener(follow_parent=False)
+        refreshes = 0
+        saves = 0
+
+        def fake_refresh():
+            nonlocal refreshes
+            refreshes += 1
+            listener.armed = {}
+
+        def fake_save():
+            nonlocal saves
+            saves += 1
+
+        listener.refresh = fake_refresh
+        listener.save = fake_save
+
+        async def run_bounded():
+            await asyncio.wait_for(listener.run(), timeout=2.0)
+
+        with mock.patch.object(h, "demo_on", return_value=False), \
+             mock.patch.object(h, "plugin_gone", return_value=False):
+            asyncio.run(run_bounded())
+
+        self.assertEqual(refreshes, 1)
+        self.assertEqual(saves, 1)
+
+    def test_run_handles_recent_refresh_without_skipping_loop_body(self):
+        listener = h.AlertListener(follow_parent=False)
+        listener._last_refresh = time.monotonic()  # within 1.0s
+        listener.armed = {}
+        saved = []
+        listener.refresh = mock.Mock()
+        listener.save = lambda: saved.append(True)
+
+        async def run_bounded():
+            await asyncio.wait_for(listener.run(), timeout=2.0)
+
+        with mock.patch.object(h, "demo_on", return_value=False), \
+             mock.patch.object(h, "plugin_gone", return_value=False):
+            asyncio.run(run_bounded())
+
+        listener.refresh.assert_not_called()
+        self.assertEqual(saved, [True])
+
+
+class RelayPumpUpstreamTests(unittest.TestCase):
+    def _make_session(self):
+        relay = type("FakeRelay", (), {"port": 55400, "token": "token123"})()
+        session = h.RelaySession(relay, None, None)
+        session.local_base = "rtsp://127.0.0.1:55400/token123/c1"
+        session.remote_base = "rtsps://console.local:7441"
+        session.remote_pattern = h.re.compile(h.re.escape(session.remote_base), h.re.IGNORECASE)
+        return session
+
+    def test_pump_upstream_no_buffer_error_under_partial_write_backpressure(self):
+        # Simulate CPython's _SelectorSocketTransport holding a memoryview export
+        # on any written buffer across await writer.drain().
+        class BackpressureWriter:
+            def __init__(self):
+                self.held_views = []
+                self.received = bytearray()
+                self._closed = False
+
+            def write(self, data):
+                mv = memoryview(data)
+                self.held_views.append(mv)  # stays alive across drain()
+                self.received.extend(data)
+
+            async def drain(self):
+                await asyncio.sleep(0)
+
+            def is_closing(self):
+                return self._closed
+
+            def close(self):
+                self._closed = True
+
+        # Frame 1 (complete in first chunk) + first 2 bytes of Frame 2, then rest of Frame 2 + Frame 3.
+        f1 = b"$\x00\x00\x04ABCD"
+        f2 = b"$\x01\x00\x05EFGHI"
+        f3 = b"$\x00\x00\x03JKL"
+
+        class ChunkedReader:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+
+            async def read(self, _n):
+                await asyncio.sleep(0)
+                return self._chunks.pop(0) if self._chunks else b""
+
+        session = self._make_session()
+        writer = BackpressureWriter()
+        # First chunk has f1 + partial f2 (triggers pos < end -> del buf[:pos]);
+        # second chunk completes f2 + f3 (triggers pos == end -> rebind buf).
+        session.upstream_reader = ChunkedReader([f1 + f2[:3], f2[3:] + f3])
+        session.client_writer = writer
+
+        asyncio.run(session.pump_upstream())
+        self.assertEqual(bytes(writer.received), f1 + f2 + f3)
+
+    def test_pump_upstream_picks_earliest_lf_lf_over_later_crlf_crlf(self):
+        class CaptureWriter:
+            def __init__(self):
+                self.chunks = []
+                self._closed = False
+
+            def write(self, data):
+                self.chunks.append(bytes(data))
+
+            async def drain(self):
+                await asyncio.sleep(0)
+
+            def is_closing(self):
+                return self._closed
+
+            def close(self):
+                self._closed = True
+
+        class OneShotReader:
+            def __init__(self, payload):
+                self.payload = payload
+
+            async def read(self, _n):
+                out, self.payload = self.payload, b""
+                return out
+
+        body = b"v=0\r\n\r\n"
+        # LF-only header block followed immediately by a body containing \r\n\r\n.
+        raw = (
+            b"RTSP/1.0 200 OK\n"
+            b"CSeq: 1\n"
+            + f"Content-Length: {len(body)}\n\n".encode()
+            + body
+        )
+        session = self._make_session()
+        writer = CaptureWriter()
+        session.upstream_reader = OneShotReader(raw)
+        session.client_writer = writer
+        asyncio.run(session.pump_upstream())
+        sent = b"".join(writer.chunks)
+        self.assertTrue(sent.startswith(b"RTSP/1.0 200 OK\r\n"))
+        self.assertTrue(sent.endswith(body))
+
+
+class PoolWatchdogStopTests(unittest.TestCase):
+    def test_conn_pool_skips_reuse_when_reusable_false(self):
+        pool = h._ConnPool("127.0.0.1", 443, "a" * 64, maxsize=2)
+        conn1 = h.PinnedHTTPSConnection("127.0.0.1", 443, "a" * 64, 5, deadline=10)
+        conn1.sock = mock.Mock()
+        pool.release(conn1)
+
+        conn_post, reused = pool.acquire(5, 10, reusable=False)
+        self.assertFalse(reused)
+        self.assertIsNot(conn_post, conn1)
+        conn_post.finish()
+
+        conn_get, reused_get = pool.acquire(5, 10, reusable=True)
+        self.assertTrue(reused_get)
+        self.assertIs(conn_get, conn1)
+        conn_get.finish()
+        pool.close()
+
+    def test_stop_unwatch_prevents_cutting_reused_connection(self):
+        stop = h.Stop()
+        conn = mock.Mock()
+        stop.watch(conn)
+        stop.unwatch(conn)
+        stop.now("cancelled")
+        conn.cut.assert_not_called()
+
+    def test_watchdog_expiry_marks_expired_before_release(self):
+        conn = h.PinnedHTTPSConnection("127.0.0.1", 443, "a" * 64, 5, deadline=0.05)
+        conn.arm(0.05)
+        deadline = time.monotonic() + 2.0
+        while not conn._expired and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(conn._expired)
+        pool = h._ConnPool("127.0.0.1", 443, "a" * 64, maxsize=2)
+        pool.release(conn)
+        self.assertTrue(pool._q.empty())
+        pool.close()
+
+    def test_protect_send_does_not_retry_expired_reused_get(self):
+        console = {"id": "c1", "name": "C1", "host": "127.0.0.1", "apiKey": "k", "certSha256": "a" * 64}
+        client = h.Protect(console)
+        calls = 0
+
+        class FakeConn:
+            def __init__(self):
+                self._expired = False
+                self.finished = False
+
+            def request(self, *_a, **_kw):
+                nonlocal calls
+                calls += 1
+                self._expired = True
+                raise TimeoutError("expired")
+
+            def finish(self):
+                self.finished = True
+
+        fake = FakeConn()
+        client._pool.acquire = mock.Mock(return_value=(fake, True))
+        try:
+            with self.assertRaises(h.ProtectError):
+                client._send("GET", "/meta/info", None, None)
+            self.assertEqual(calls, 1)
+            self.assertTrue(fake.finished)
+        finally:
+            client.close()
+
+
+class CmdStreamsTests(unittest.TestCase):
+    def test_cmd_streams_validates_camera_id_on_subsequent_uids(self):
+        config = {
+            "consoles": [
+                {"id": "c1", "name": "C1", "host": "127.0.0.1", "apiKey": "k", "certSha256": "a" * 64},
+            ]
+        }
+        seen = []
+
+        class FakeProtect:
+            def __init__(self, console, _cfg):
+                self.console = console
+
+            def stream_url(self, camera_id, quality):
+                seen.append((camera_id, quality))
+                return f"rtsp://127.0.0.1:55400/tok/{camera_id}"
+
+            def close(self):
+                pass
+
+        args = type("Args", (), {
+            "cameras": ["c1_cam1", "c1_../meta/info", "c1", "c1_cam2", "c1_cam1"],
+            "quality": "low",
+        })()
+        buf = io.StringIO()
+        with mock.patch.object(h, "require_config", return_value=config), \
+             mock.patch.object(h, "Protect", FakeProtect), \
+             mock.patch.object(h, "_ensure_relay", return_value={"port": 55400, "token": "tok"}), \
+             mock.patch.object(h, "relay_guard", return_value=mock.MagicMock(__enter__=lambda s: None, __exit__=lambda *a: None)), \
+             mock.patch("sys.stdout", buf):
+            h.cmd_streams(args)
+
+        out = json.loads(buf.getvalue())
+        self.assertEqual(set(out.keys()), {"c1_cam1", "c1_cam2"})
+        self.assertEqual({cid for cid, _ in seen}, {"cam1", "cam2"})
+
+
+class ConfigPrefsAndCleanupTests(unittest.TestCase):
+    def test_load_config_api_keys_false_strips_file_api_key_and_skips_keyring(self):
+        raw_cfg = {
+            "consoles": [{
+                "id": "c1",
+                "name": "C1",
+                "host": "192.0.2.1",
+                "apiKey": "secret-api-key",
+                "loginUser": "viewer",
+                "loginPassword": "secret-login-pw",
+                "certSha256": "a" * 64,
+            }]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "config.json")
+            with open(cfg_path, "w") as handle:
+                json.dump(raw_cfg, handle)
+            os.chmod(cfg_path, 0o600)
+            with mock.patch.object(h, "CONFIG_PATH", cfg_path), \
+                 mock.patch.object(h, "demo_on", return_value=False), \
+                 mock.patch.object(h, "resolve_keys") as rk:
+                cfg = h.load_config(api_keys=False)
+                rk.assert_not_called()
+                self.assertNotIn("apiKey", cfg["consoles"][0])
+                self.assertEqual(cfg["consoles"][0]["loginPassword"], "secret-login-pw")
+
+    def test_reapply_prefs_preserves_updated_at_and_restores_order_on_unfavorite(self):
+        state = {
+            "configured": True,
+            "updatedAt": 123456,
+            "cameras": [
+                {"uid": "c1_b", "id": "b", "console": "c1", "consoleName": "Home", "name": "Zebra", "favorite": True},
+                {"uid": "c1_a", "id": "a", "console": "c1", "consoleName": "Home", "name": "Alpha", "favorite": False},
+            ],
+        }
+        written = {}
+        with mock.patch.object(h, "previous_state", return_value=state), \
+             mock.patch.object(h, "load_prefs", return_value={"hidden": [], "favorite": "", "alerts": {}, "hideOffline": False, "notify": True}), \
+             mock.patch.object(h, "demo_on", return_value=False), \
+             mock.patch.object(h, "write_json", side_effect=lambda _p, data: written.update(data)):
+            result = h.reapply_prefs_to_state()
+        self.assertEqual(result["updatedAt"], 123456)
+        self.assertEqual([c["name"] for c in result["cameras"]], ["Alpha", "Zebra"])
+
+    def test_timeline_server_cleanup_closes_pooled_sessions(self):
+        closed = []
+
+        class FakeSession:
+            def close(self):
+                closed.append(True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(h, "TIMELINE_DIR", tmp):
+                server = h.TimelineServer({"consoles": []})
+                server.sessions["c1"] = (FakeSession(), time.monotonic())
+                server.cleanup()
+        self.assertEqual(closed, [True])
+        self.assertEqual(server.sessions, {})
+
+    def test_export_prechecks_spend_and_runtime_room_before_write_for_small_clip(self):
+        console = {
+            "id": "c1",
+            "name": "C1",
+            "host": "127.0.0.1",
+            "loginUser": "u",
+            "loginPassword": "p",
+            "certSha256": "a" * 64,
+        }
+        session = h.ProtectSession(console, fresh=True)
+        events = []
+
+        class FakeResponse:
+            def __init__(self, payload):
+                self._chunks = [payload]
+                self.length = 0
+
+            def read1(self, _n):
+                return self._chunks.pop(0) if self._chunks else b""
+
+        class FakeConn:
+            def finish(self):
+                pass
+
+        # Minimal valid ftyp + moov boxes >= 1024 bytes so is_mp4 passes.
+        ftyp = b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom"
+        moov_body = b"\x00" * 1024
+        moov = (len(moov_body) + 8).to_bytes(4, "big") + b"moov" + moov_body
+        mp4_payload = ftyp + moov
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "clip.mp4")
+
+            def fake_spend(n):
+                events.append(("spend", n))
+                raise h.ProtectError("budget hit before write")
+
+            with mock.patch.object(session, "open", return_value=(FakeConn(), FakeResponse(mp4_payload))), \
+                 mock.patch.object(h, "runtime_room", side_effect=lambda n: events.append(("room", n))):
+                with self.assertRaises(h.ProtectError):
+                    session.export("cam1", 100, 110, "low", out_path, spend=fake_spend)
+                self.assertEqual(events, [("spend", len(mp4_payload))])
+                self.assertFalse(os.path.exists(out_path))
+
+            # Verify runtime_room is called once before write (not again after EOF).
+            events.clear()
+            with mock.patch.object(session, "open", return_value=(FakeConn(), FakeResponse(mp4_payload))), \
+                 mock.patch.object(h, "runtime_room", side_effect=lambda n: events.append(("room", n))):
+                session.export("cam1", 100, 110, "low", out_path, spend=lambda n: events.append(("spend", n)))
+            self.assertEqual(events[0], ("spend", len(mp4_payload)))
+            self.assertEqual(len([e for e in events if e[0] == "room"]), 1)
+            self.assertTrue(os.path.exists(out_path))
+        session.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

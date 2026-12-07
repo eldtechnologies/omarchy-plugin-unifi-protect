@@ -1114,7 +1114,7 @@ Panel {
     path: root.statePath
     limit: 2 * 1024 * 1024
     onLoaded: function(text) { root.applyState(text) }
-    onFailed: root.state = ({})
+    onFailed: { root.state = ({}); root.lastStateText = "" }
   }
 
   BoundedFile {
@@ -2210,7 +2210,12 @@ Panel {
           visible: root.alertsView && !root.liveMode
           width: parent.width
           height: parent.height - headerRow.height - panelBody.spacing
-          implicitHeight: Math.max(contentHeight, Commons.Style.space(48))
+          readonly property real rowPitch: Commons.Style.space(64) + spacing
+          readonly property real headerHeight: headerItem ? headerItem.implicitHeight : 0
+          readonly property real footerHeight: footerItem && footerItem.visible ? footerItem.implicitHeight : 0
+          implicitHeight: Math.max(
+            headerHeight + root.logAlerts.length * rowPitch + footerHeight,
+            Commons.Style.space(48))
           spacing: Commons.Style.space(4)
           clip: true
           boundsBehavior: Flickable.StopAtBounds

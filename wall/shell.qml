@@ -53,11 +53,11 @@ ShellRoot {
     if (!streamBatchQueue[quality]) streamBatchQueue[quality] = {}
     if (!streamBatchQueue[quality][uid]) streamBatchQueue[quality][uid] = []
     streamBatchQueue[quality][uid].push(callback)
-    if (!streamBatchProcess.running) streamBatchTimer.restart()
+    if (!streamBatchProcess.running && Object.keys(streamBatchPending).length === 0) streamBatchTimer.restart()
   }
 
   function flushStreamBatch() {
-    if (streamBatchProcess.running || shell.cli === "") return
+    if (streamBatchProcess.running || Object.keys(streamBatchPending).length > 0 || shell.cli === "") return
     var qualities = Object.keys(streamBatchQueue)
     if (qualities.length === 0) return
     var quality = qualities[0]
@@ -67,7 +67,7 @@ ShellRoot {
     if (uids.length === 0) { flushStreamBatch(); return }
     streamBatchQuality = quality
     streamBatchPending = pending
-    streamBatchProcess.command = [shell.cli, "streams"].concat(uids).concat(["--quality", quality])
+    streamBatchProcess.command = [shell.cli, "streams", "--quality", quality, "--"].concat(uids)
     streamBatchProcess.running = true
     streamBatchWait.restart()
   }
@@ -97,6 +97,7 @@ ShellRoot {
             try { cbs[j]("") } catch (error) { }
           }
         }
+        if (Object.keys(shell.streamBatchQueue).length > 0) streamBatchTimer.restart()
       }
     }
   }
@@ -119,7 +120,8 @@ ShellRoot {
       var uids = Object.keys(pending)
       for (var i = 0; i < uids.length; i++) {
         var uid = uids[i]
-        var fresh = typeof resolved[uid] === "string" ? resolved[uid].trim() : ""
+        var raw = Object.prototype.hasOwnProperty.call(resolved, uid) ? resolved[uid] : ""
+        var fresh = typeof raw === "string" ? raw.trim() : ""
         var validRtsp = /^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(fresh)
         var validFile = fresh.indexOf("file:///") === 0
         var key = uid + "|" + quality
@@ -1002,7 +1004,7 @@ ShellRoot {
       videoOutput: video
       // Grid tiles are always silent, so they skip audio entirely (-1 turns
       // the track off) and allocate no AudioOutput sink.
-      audioOutput: audioLoader.item
+      audioOutput: audioLoader.item as AudioOutput
       activeAudioTrack: stream.playAudio ? 0 : -1
       // Low-latency mode suits live network streams; for a local file (the
       // demo) it drops every frame, so only RTSP gets it.
@@ -1148,7 +1150,7 @@ ShellRoot {
     MediaPlayer {
       id: deckPlayer
       videoOutput: deckVideo
-      audioOutput: deckAudioLoader.item
+      audioOutput: deckAudioLoader.item as AudioOutput
       activeAudioTrack: deck.playAudio ? 0 : -1
       onErrorOccurred: function(error, errorString) {
         if (deck.clip !== null) deck.failed(errorString || "cannot play the recording")
@@ -1592,7 +1594,7 @@ ShellRoot {
     Connections {
       target: shell
       function onScrubbingChanged() { playback.refresh() }
-      function onSeekSerialChanged() { playback.failedChunk = -1; playback.triedChunk = -1; playback.readyAhead = null; playback.refresh() }
+      function onSeekSerialChanged() { playback.failedChunk = -1; playback.triedChunk = -1; playback.fetchedAhead = -1; playback.readyAhead = null; playback.refresh() }
       function onChunkStartChanged() { if (!shell.scrubbing) playback.refresh() }
       function onPausedChanged() { playback.refresh() }
       function onBackendReadyChanged() {
