@@ -127,13 +127,23 @@ BarWidget {
 
     tooltipText: panelLoader.item ? panelLoader.item.barTooltip : "UniFi Protect"
 
-    // Pulses in the urgent colour until the panel is opened.
+    // Pulses in the urgent colour when an alert arrives, then stays lit in
+    // the urgent colour so an unattended alert never repaints the bar forever.
     SequentialAnimation on opacity {
+      id: alertPulse
       running: root.alerting
-      loops: Animation.Infinite
+      loops: 12
       NumberAnimation { to: 0.3; duration: 650; easing.type: Easing.InOutSine }
       NumberAnimation { to: 1; duration: 650; easing.type: Easing.InOutSine }
       onRunningChanged: if (!running) button.opacity = 1
+    }
+
+    Connections {
+      target: panelLoader.item
+      enabled: panelLoader.item !== null
+      function onLatestAlertChanged() {
+        if (root.alerting) alertPulse.restart()
+      }
     }
 
     onPressed: function(buttonCode) {

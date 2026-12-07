@@ -41,6 +41,104 @@ ShellRoot {
     copy[key] = url
     freshUrls = copy
   }
+
+  // Coalesced stream refresh: when multiple tiles wake at once (unlock,
+  // page turn, return from enlarged/timeline), resolve all of them in one
+  // `eld-unifi-protect streams` process instead of spawning N processes.
+  property var streamBatchQueue: ({})
+  property string streamBatchQuality: ""
+  property var streamBatchPending: ({})
+
+  function queueStreamRefresh(uid, quality, callback) {
+    if (!streamBatchQueue[quality]) streamBatchQueue[quality] = {}
+    if (!streamBatchQueue[quality][uid]) streamBatchQueue[quality][uid] = []
+    streamBatchQueue[quality][uid].push(callback)
+    if (!streamBatchProcess.running) streamBatchTimer.restart()
+  }
+
+  function flushStreamBatch() {
+    if (streamBatchProcess.running || shell.cli === "") return
+    var qualities = Object.keys(streamBatchQueue)
+    if (qualities.length === 0) return
+    var quality = qualities[0]
+    var pending = streamBatchQueue[quality]
+    delete streamBatchQueue[quality]
+    var uids = Object.keys(pending)
+    if (uids.length === 0) { flushStreamBatch(); return }
+    streamBatchQuality = quality
+    streamBatchPending = pending
+    streamBatchProcess.command = [shell.cli, "streams"].concat(uids).concat(["--quality", quality])
+    streamBatchProcess.running = true
+    streamBatchWait.restart()
+  }
+
+  Timer {
+    id: streamBatchTimer
+    interval: 25
+    repeat: false
+    onTriggered: shell.flushStreamBatch()
+  }
+
+  Timer {
+    id: streamBatchWait
+    interval: 30000
+    repeat: false
+    onTriggered: {
+      if (streamBatchProcess.running) {
+        streamBatchProcess.signal(9)
+      } else if (Object.keys(shell.streamBatchPending).length > 0) {
+        var pending = shell.streamBatchPending
+        shell.streamBatchQuality = ""
+        shell.streamBatchPending = ({})
+        var uids = Object.keys(pending)
+        for (var i = 0; i < uids.length; i++) {
+          var cbs = pending[uids[i]] || []
+          for (var j = 0; j < cbs.length; j++) {
+            try { cbs[j]("") } catch (error) { }
+          }
+        }
+      }
+    }
+  }
+
+  Process {
+    id: streamBatchProcess
+    stdout: StdioCollector { id: streamBatchOut }
+    onExited: function(exitCode) {
+      streamBatchWait.stop()
+      var quality = shell.streamBatchQuality
+      var pending = shell.streamBatchPending
+      shell.streamBatchQuality = ""
+      shell.streamBatchPending = ({})
+      var resolved = {}
+      if (exitCode === 0) {
+        try { resolved = JSON.parse(streamBatchOut.text) || {} } catch (error) { resolved = {} }
+      }
+      var nowMs = Date.now()
+      var updated = null
+      var uids = Object.keys(pending)
+      for (var i = 0; i < uids.length; i++) {
+        var uid = uids[i]
+        var fresh = typeof resolved[uid] === "string" ? resolved[uid].trim() : ""
+        var validRtsp = /^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(fresh)
+        var validFile = fresh.indexOf("file:///") === 0
+        var key = uid + "|" + quality
+        if (validRtsp) {
+          shell.vouchedAt[key] = nowMs
+          if (fresh !== shell.freshUrls[key]) {
+            if (!updated) updated = Object.assign({}, shell.freshUrls)
+            updated[key] = fresh
+          }
+        }
+        var cbs = pending[uid] || []
+        for (var j = 0; j < cbs.length; j++) {
+          try { cbs[j](validRtsp || validFile ? fresh : "") } catch (error) { }
+        }
+      }
+      if (updated) shell.freshUrls = updated
+      if (Object.keys(shell.streamBatchQueue).length > 0) streamBatchTimer.restart()
+    }
+  }
   // When the helper last said the relay behind an address is running: for
   // every address at once as the last thing before it wrote this window's
   // config (its own time, in the config; none there means not vouched
@@ -234,6 +332,7 @@ ShellRoot {
   property real now: Date.now() / 1000
   property bool reviewing: false
   property real playhead: 0
+  readonly property int playheadSec: Math.floor(playhead)
   property bool scrubbing: false
   property bool paused: false
   property real anchorPlayhead: 0
@@ -499,7 +598,14 @@ ShellRoot {
   // asked every few seconds; while it says locked, live streams are
   // stopped, a recording is paused and nothing sounds.
   property bool locked: false
-  onLockedChanged: if (locked && reviewing && !paused) togglePause()
+  onLockedChanged: {
+    if (locked) {
+      if (reviewing && !paused) togglePause()
+    } else if (timeline) {
+      now = Date.now() / 1000
+      if (backendReady) loadIndex()
+    }
+  }
 
   Process {
     id: lockAsk
@@ -676,14 +782,14 @@ ShellRoot {
   Timer {
     interval: 60000
     repeat: true
-    running: shell.timeline && shell.backendReady
+    running: shell.timeline && shell.backendReady && !shell.locked
     onTriggered: shell.loadIndex()
   }
 
   Timer {
     interval: 1000
     repeat: true
-    running: shell.timeline
+    running: shell.timeline && !shell.locked
     onTriggered: {
       shell.now = Date.now() / 1000
       // A view held on a stretch of the past moves with the 24 hours.
@@ -763,6 +869,15 @@ ShellRoot {
   }
 
   // Hides the key hints a few seconds after the last keypress or move.
+  property real lastHintAt: 0
+  function nudgeHints() {
+    var t = Date.now()
+    if (!hintTimer.running || t - lastHintAt >= 500) {
+      lastHintAt = t
+      hintTimer.restart()
+    }
+  }
+
   Timer {
     id: hintTimer
     interval: 4000
@@ -777,8 +892,7 @@ ShellRoot {
   component Picture: Item {
     id: picture
     property alias source: decoded.source
-    property int box: 1280
-    clip: true
+    property int box: Math.max(256, Math.min(1280, Math.ceil(width * 2 / 256) * 256))
 
     Image {
       id: decoded
@@ -805,13 +919,16 @@ ShellRoot {
     property bool counted: false
     property string snapshot: ""
     property bool playAudio: false
+    property bool suspended: false
+    property int refreshSerial: 0
+    property bool refreshing: false
     readonly property bool live: player.playbackState === MediaPlayer.PlayingState
                                  && player.mediaStatus !== MediaPlayer.LoadingMedia
                                  && player.mediaStatus !== MediaPlayer.StalledMedia
     property string error: ""
 
     function start() {
-      if (playUrl === "" || shell.locked) return
+      if (playUrl === "" || held) return
       counted = false
       // Setting the same URL again would not reconnect: the player resumes
       // its dead stream, reports it as buffered and freezes. Clear it first.
@@ -838,20 +955,21 @@ ShellRoot {
     // have stopped since: its port is then anybody's to listen on. (A
     // file, in demo mode, is no relay's address.)
     function connect() {
-      if (playUrl === "") return
+      if (playUrl === "" || held) return
       if (playUrl.indexOf("rtsp://") !== 0 || shell.vouched(key)) start()
       else reconnect()
     }
 
     // Another camera (the enlarged view flips) starts afresh.
-    onKeyChanged: { failures = 0; retry.stop() }
+    onKeyChanged: { failures = 0; retry.stop(); refreshSerial++; refreshing = false }
     onPlayUrlChanged: connect()
     Component.onCompleted: connect()
 
-    // Nothing streams behind a locked screen; it starts again after.
-    readonly property bool held: shell.locked
+    // Nothing streams behind a locked screen or while hidden behind an
+    // enlarged camera; it starts again when visible and unlocked.
+    readonly property bool held: shell.locked || suspended
     onHeldChanged: {
-      if (held) { retry.stop(); player.stop(); player.source = "" }
+      if (held) { retry.stop(); refreshSerial++; refreshing = false; player.stop(); player.source = "" }
       else connect()        // the relay may have gone meanwhile: by the helper
     }
 
@@ -859,7 +977,7 @@ ShellRoot {
     Picture {
       anchors.fill: parent
       visible: !stream.live && stream.snapshot !== ""
-      source: stream.snapshot
+      source: visible ? stream.snapshot : ""
       opacity: 0.5
     }
 
@@ -869,19 +987,22 @@ ShellRoot {
       fillMode: VideoOutput.PreserveAspectFit
     }
 
-    AudioOutput {
-      id: audio
-      // Follow the system default if it changes while the wall is up.
-      device: shell.mediaDevices.defaultAudioOutput
-      muted: shell.muted || shell.locked
+    Loader {
+      id: audioLoader
+      active: stream.playAudio
+      sourceComponent: AudioOutput {
+        // Follow the system default if it changes while the wall is up.
+        device: shell.mediaDevices.defaultAudioOutput
+        muted: shell.muted || shell.locked
+      }
     }
 
     MediaPlayer {
       id: player
       videoOutput: video
       // Grid tiles are always silent, so they skip audio entirely (-1 turns
-      // the track off) rather than decoding it only to mute it.
-      audioOutput: stream.playAudio ? audio : null
+      // the track off) and allocate no AudioOutput sink.
+      audioOutput: audioLoader.item
       activeAudioTrack: stream.playAudio ? 0 : -1
       // Low-latency mode suits live network streams; for a local file (the
       // demo) it drops every frame, so only RTSP gets it.
@@ -910,76 +1031,31 @@ ShellRoot {
       onTriggered: stream.reconnect()
     }
 
-    // To an address given earlier: only by way of the helper. The relay
-    // may have stopped (it does when nothing has played for a minute, as
-    // behind a locked screen) or restarted with a new port and token, and
-    // the port it had is then anybody's to listen on. An address is tried
-    // again only once the helper has said the relay behind it is running.
-    // Every way out of here leaves a stream starting or a timer set.
+    // To an address given earlier: only by way of the helper (batched on
+    // `shell` so waking N tiles spawns one helper instead of N).
     function reconnect() {
       player.stop()
-      if (shell.locked) return        // started again when unlocked
+      if (held) return        // started again when visible and unlocked
       if (shell.cli === "" || stream.uid === "") { stream.start(); return }
-      if (refresh.running) {
-        // This camera's answer is on its way and starts the stream; for
-        // another camera's, asked again in a moment.
-        if (refresh.forKey !== stream.key) {
-          retry.interval = 3000
-          retry.restart()
-        }
-        return
-      }
-      refresh.forKey = stream.key
-      refresh.stale = stream.playUrl
-      refresh.command = [shell.cli, "stream", stream.uid, "--quality", stream.quality]
-      refresh.running = true
-      refreshWait.restart()
-    }
-
-    // The helper answers in seconds; one that has not in half a minute is
-    // ended, and the tile tries again later. One that could not even be
-    // started (the plugin's files replaced under an open window) gives no
-    // answer either: counted as a failure here, so the tile tries again.
-    Timer {
-      id: refreshWait
-      interval: 30000
-      onTriggered: {
-        if (refresh.running) refresh.signal(9)
-        else { stream.counted = false; stream.failed("") }
-      }
-    }
-
-    Process {
-      id: refresh
-      property string forKey: ""
-      property string stale: ""
-      stdout: StdioCollector { id: refreshOut }
-      onExited: function(exitCode) {
-        refreshWait.stop()
-        // The view moved on to another camera meanwhile: not ours to use;
-        // asked anew for the one shown now.
-        if (forKey !== stream.key) {
-          if (!stream.live) { stream.counted = false; stream.failed("") }
-          return
-        }
-        var fresh = refreshOut.text.trim()
+      if (refreshing) return
+      refreshing = true
+      var myKey = stream.key
+      var mySerial = ++refreshSerial
+      shell.queueStreamRefresh(stream.uid, stream.quality, function(fresh) {
+        if (mySerial !== stream.refreshSerial || myKey !== stream.key || stream.held) return
+        stream.refreshing = false
         retry.stop()
-        if (exitCode === 0 && /^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(fresh)) {
-          // The helper has just seen to the relay behind this address.
-          shell.vouchedAt[forKey] = Date.now()
-          // Against the address in use now, not the one asked about: a
-          // twin tile's answer may have changed it meanwhile.
-          if (fresh !== stream.playUrl) shell.setFreshUrl(forKey, fresh)   // playUrl changes and starts it
-          else stream.start()
-        } else if (exitCode === 0 && fresh === stream.playUrl && fresh.indexOf("file:///") === 0) {
+        if (fresh !== "" && /^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(fresh)) {
+          // If fresh differs from playUrl, shell.freshUrls update triggers
+          // onPlayUrlChanged -> connect() -> start(); if identical, start now.
+          if (fresh === stream.playUrl) stream.start()
+        } else if (fresh !== "" && fresh === stream.playUrl && fresh.indexOf("file:///") === 0) {
           stream.start()        // demo mode's file
         } else {
-          // No word from the helper, or none that is an address of ours:
-          // nothing is connected to; later.
           stream.counted = false
           stream.failed("")
         }
-      }
+      })
     }
 
     Text {
@@ -1053,23 +1129,26 @@ ShellRoot {
 
     Connections {
       target: deckVideo.videoSink
+      enabled: deck.clip !== null && deck.positioned && !deck.hasFrame
       function onVideoFrameChanged() {
-        if (deck.clip !== null && deck.positioned && !deck.hasFrame
-            && Math.abs(deckPlayer.position - deck.target) < 2000)
+        if (Math.abs(deckPlayer.position - deck.target) < 2000)
           deck.hasFrame = true
       }
     }
 
-    AudioOutput {
-      id: deckAudio
-      device: shell.mediaDevices.defaultAudioOutput
-      muted: shell.muted || shell.locked
+    Loader {
+      id: deckAudioLoader
+      active: deck.playAudio
+      sourceComponent: AudioOutput {
+        device: shell.mediaDevices.defaultAudioOutput
+        muted: shell.muted || shell.locked
+      }
     }
 
     MediaPlayer {
       id: deckPlayer
       videoOutput: deckVideo
-      audioOutput: deck.playAudio ? deckAudio : null
+      audioOutput: deckAudioLoader.item
       activeAudioTrack: deck.playAudio ? 0 : -1
       onErrorOccurred: function(error, errorString) {
         if (deck.clip !== null) deck.failed(errorString || "cannot play the recording")
@@ -1119,6 +1198,7 @@ ShellRoot {
     property real askedChunk: -1
     property real failedChunk: -1
     property real fetchedAhead: -1
+    property var readyAhead: null
     property real upgradeChunk: -1
     property real refetchedAt: 0
     property int serial: 0
@@ -1192,6 +1272,7 @@ ShellRoot {
       askedChunk = -1
       failedChunk = -1
       fetchedAhead = -1
+      readyAhead = null
       upgradeChunk = -1
       stillPath = ""
       stillAt = -1
@@ -1317,6 +1398,13 @@ ShellRoot {
           }
           return
         }
+        if (readyAhead !== null && readyAhead.chunk === chunk) {
+          var staged = readyAhead
+          readyAhead = null
+          loadClip(staged)
+          wantUpgrade()
+          return
+        }
       }
       if (askedChunk === chunk || failedChunk === chunk || Date.now() < busyUntil) return
       var end = Math.min(chunk + shell.chunkSeconds, Math.floor(Date.now() / 1000) - shell.recordLag)
@@ -1412,14 +1500,25 @@ ShellRoot {
       else if (player.playbackState !== MediaPlayer.PlayingState && want < player.duration - 200) player.play()
     }
 
-    // The next clip, fetched and made ready before this one ends. Close
-    // behind "now" the next minute is not all recorded yet: then what
-    // there is of it, in the last seconds.
+    // The next clip, prefetched to disk up to 20 s ahead, and loaded into
+    // the back decoder only in the last 4 s so two decoders do not run
+    // concurrently per tile for a third of every minute.
     function fetchAhead() {
       var next = shell.chunkStart + shell.chunkSeconds
-      if (shell.paused || fetchedAhead === next || Date.now() < busyUntil) return
+      if (shell.paused || Date.now() < busyUntil) return
       var left = next - shell.playhead
-      if (left > 20) return
+      if (readyAhead !== null && readyAhead.chunk === next) {
+        if (left <= 4) {
+          var backClip = playback.back.clip
+          if (backClip === null || backClip.chunk < shell.chunkStart) {
+            var staged = readyAhead
+            readyAhead = null
+            loadClip(staged)
+          }
+        }
+        return
+      }
+      if (fetchedAhead === next || left > 20) return
       var recorded = Math.floor(Date.now() / 1000) - shell.recordLag
       var end = next + shell.chunkSeconds
       if (end > recorded) {
@@ -1454,8 +1553,10 @@ ShellRoot {
           if (back.chunk !== next) playback.fetchedAhead = -1
           return
         }
-        playback.loadClip({ path: reply.path, start: reply.start, end: reply.end, chunk: next,
-                            seek: shell.seekSerial, quality: playback.quality })
+        var nextClip = { path: reply.path, start: reply.start, end: reply.end, chunk: next,
+                         seek: shell.seekSerial, quality: playback.quality }
+        if (next === shell.chunkStart || next - shell.playhead <= 4) playback.loadClip(nextClip)
+        else playback.readyAhead = nextClip
       })
     }
 
@@ -1473,6 +1574,7 @@ ShellRoot {
       askedChunk = -1
       upgradeChunk = -1
       fetchedAhead = -1
+      readyAhead = null
       dropClips()
     }
     onNeedsLoginChanged: refresh()
@@ -1483,9 +1585,14 @@ ShellRoot {
 
     Connections {
       target: shell
-      function onPlayheadChanged() { if (shell.scrubbing) playback.refresh() }
+      enabled: playback.active && shell.scrubbing
+      function onPlayheadChanged() { playback.refresh() }
+    }
+
+    Connections {
+      target: shell
       function onScrubbingChanged() { playback.refresh() }
-      function onSeekSerialChanged() { playback.failedChunk = -1; playback.triedChunk = -1; playback.refresh() }
+      function onSeekSerialChanged() { playback.failedChunk = -1; playback.triedChunk = -1; playback.readyAhead = null; playback.refresh() }
       function onChunkStartChanged() { if (!shell.scrubbing) playback.refresh() }
       function onPausedChanged() { playback.refresh() }
       function onBackendReadyChanged() {
@@ -1496,11 +1603,12 @@ ShellRoot {
         playback.failedChunk = -1
         playback.upgradeChunk = -1
         playback.fetchedAhead = -1
+        playback.readyAhead = null
         playback.busyUntil = 0
         playback.triedChunk = -1
         playback.refresh()
       }
-      function onNowChanged() { if (!shell.scrubbing) playback.refresh() }
+      function onNowChanged() { if (playback.active && !shell.scrubbing && !shell.paused && !shell.locked) playback.refresh() }
     }
 
     Deck {
@@ -1530,7 +1638,7 @@ ShellRoot {
       // from about where the playhead is, never an old one flashing back.
       visible: playback.stillPath !== "" && playback.problem === ""
                && (shell.scrubbing || (playback.stillFresh && !playback.videoShowing))
-      source: playback.stillPath !== "" ? "file://" + playback.stillPath : ""
+      source: visible ? "file://" + playback.stillPath : ""
     }
 
     Text {
@@ -1542,7 +1650,7 @@ ShellRoot {
       visible: text !== ""
       text: playback.needsLogin
             ? "Sign in to see recordings\neld-unifi-protect login " + (playback.info.console || "")
-            : playback.problem === "nofootage" ? "No recording at " + shell.clockText(shell.playhead, false)
+            : playback.problem === "nofootage" ? "No recording at " + shell.clockText(shell.playheadSec, false)
             : playback.problem !== "" ? playback.problem
             : !playback.usable(playback.shown.clip) && !playback.stillFresh ? "Loading…" : ""
       color: playback.problem !== "" && playback.problem !== "nofootage" ? "#ff7777" : "#cccccc"
@@ -1583,7 +1691,7 @@ ShellRoot {
       textFormat: Text.PlainText
       x: 16
       y: 8
-      text: shell.reviewing ? shell.clockText(shell.playhead, true) : "LIVE"
+      text: shell.reviewing ? shell.clockText(shell.playheadSec, true) : "LIVE"
       color: shell.reviewing ? "white" : "#ff5555"
       font.pixelSize: 22
       font.bold: true
@@ -1773,41 +1881,66 @@ ShellRoot {
             readonly property var info: lane.info
             readonly property real viewStart: shell.viewStart
             readonly property real span: shell.span
-            onInfoChanged: requestPaint()
-            onViewStartChanged: requestPaint()
-            onSpanChanged: requestPaint()
-            onWidthChanged: requestPaint()
-            onHeightChanged: requestPaint()
+            property real paintedStart: -1
+            property real paintedSpan: -1
+
+            function maybePaint(force) {
+              if (width <= 0 || height <= 0) return
+              if (force || paintedStart < 0 || paintedSpan !== span
+                  || Math.abs(viewStart - paintedStart) / span * width >= 1.0) {
+                requestPaint()
+              }
+            }
+
+            onInfoChanged: maybePaint(true)
+            onViewStartChanged: maybePaint(false)
+            onSpanChanged: maybePaint(true)
+            onWidthChanged: maybePaint(true)
+            onHeightChanged: maybePaint(true)
 
             onPaint: {
               var ctx = getContext("2d")
               var w = width, h = height
               var start = shell.viewStart, span = shell.span, now = shell.now
+              paintedStart = start
+              paintedSpan = span
               function x(time) { return (time - start) / span * w }
               ctx.clearRect(0, 0, w, h)
-              // No footage, until shown otherwise: dark, hatched.
+              // No footage, until shown otherwise: dark, hatched. Skip drawing
+              // hatch strokes across regions that solid coverage immediately hides.
               ctx.fillStyle = "#17181a"
               ctx.fillRect(0, 0, w, h)
-              ctx.strokeStyle = "#2b2d30"
-              ctx.lineWidth = 1
-              ctx.beginPath()
-              for (var d = -h; d < w; d += 7) {
-                ctx.moveTo(d, h)
-                ctx.lineTo(d + h, 0)
+              var hasInfo = info && !info.needsLogin && !info.error
+              var edge = hasInfo ? Math.min(w, x(now)) : 0
+              var solidFrom = w, solidTo = w
+              if (hasInfo && info.coverage === "always") {
+                solidFrom = Math.max(0, x(info.from || 0))
+                solidTo = edge
+              } else if (hasInfo && info.coverage === "unknown") {
+                solidFrom = 0
+                solidTo = edge
               }
-              ctx.stroke()
-              if (!info || info.needsLogin || info.error) return
+              if (!(solidFrom <= 0 && solidTo >= w)) {
+                ctx.strokeStyle = "#2b2d30"
+                ctx.lineWidth = 1
+                ctx.beginPath()
+                for (var d = -h; d < w; d += 7) {
+                  if (solidTo > solidFrom && d >= solidFrom && d + h <= solidTo) continue
+                  ctx.moveTo(d, h)
+                  ctx.lineTo(d + h, 0)
+                }
+                ctx.stroke()
+              }
+              if (!hasInfo) return
               var events = info.events || []
-              var edge = Math.min(w, x(now))
               var pad = 10
               ctx.fillStyle = "#2c4152"
               if (info.coverage === "always") {
-                var from = Math.max(0, x(info.from || 0))
-                if (edge > from) ctx.fillRect(from, 0, edge - from, h)
+                if (solidTo > solidFrom) ctx.fillRect(solidFrom, 0, solidTo - solidFrom, h)
               } else if (info.coverage === "unknown") {
                 // A schedule, say: there may be footage anywhere.
                 ctx.fillStyle = "#22292f"
-                ctx.fillRect(0, 0, edge, h)
+                if (edge > 0) ctx.fillRect(0, 0, edge, h)
               } else if (info.coverage === "events") {
                 for (var i = 0; i < events.length; i++) {
                   var a = x(events[i].start - pad), b = x((events[i].end || now) + pad)
@@ -1856,12 +1989,25 @@ ShellRoot {
       height: 24
       readonly property real viewStart: shell.viewStart
       readonly property real span: shell.span
-      onViewStartChanged: requestPaint()
-      onSpanChanged: requestPaint()
-      onWidthChanged: requestPaint()
+      property real paintedStart: -1
+      property real paintedSpan: -1
+
+      function maybePaint(force) {
+        if (width <= 0 || height <= 0) return
+        if (force || paintedStart < 0 || paintedSpan !== span
+            || Math.abs(viewStart - paintedStart) / span * width >= 1.0) {
+          requestPaint()
+        }
+      }
+
+      onViewStartChanged: maybePaint(false)
+      onSpanChanged: maybePaint(true)
+      onWidthChanged: maybePaint(true)
 
       onPaint: {
         var ctx = getContext("2d")
+        paintedStart = shell.viewStart
+        paintedSpan = shell.span
         ctx.clearRect(0, 0, width, height)
         var steps = [60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600]
         var step = steps[steps.length - 1]
@@ -1901,18 +2047,24 @@ ShellRoot {
       color: shell.markOut - shell.markIn > shell.saveLimit ? "#40ff5555" : "#40ffd24a"
     }
 
-    Repeater {
-      model: [shell.markIn, shell.markOut]
-      Rectangle {
-        required property real modelData
-        readonly property real at: timelineStrip.xAt(modelData)
-        visible: modelData >= 0 && at >= 0 && at <= timelineStrip.trackWidth
-        x: timelineStrip.trackX + at - 1
-        y: laneColumn.y - 4
-        width: 2
-        height: timelineStrip.lanesHeight + 8
-        color: "#ffd24a"
-      }
+    Rectangle {
+      readonly property real at: timelineStrip.xAt(shell.markIn)
+      visible: shell.markIn >= 0 && at >= 0 && at <= timelineStrip.trackWidth
+      x: timelineStrip.trackX + at - 1
+      y: laneColumn.y - 4
+      width: 2
+      height: timelineStrip.lanesHeight + 8
+      color: "#ffd24a"
+    }
+
+    Rectangle {
+      readonly property real at: timelineStrip.xAt(shell.markOut)
+      visible: shell.markOut >= 0 && at >= 0 && at <= timelineStrip.trackWidth
+      x: timelineStrip.trackX + at - 1
+      y: laneColumn.y - 4
+      width: 2
+      height: timelineStrip.lanesHeight + 8
+      color: "#ffd24a"
     }
 
     // ---- the pointer ----
@@ -1938,7 +2090,7 @@ ShellRoot {
         id: hoverLabel
         textFormat: Text.PlainText
         anchors.centerIn: parent
-        text: shell.clockText(timelineStrip.timeAt(trackArea.mouseX), false)
+        text: parent.visible ? shell.clockText(timelineStrip.timeAt(trackArea.mouseX), false) : ""
         color: "white"
         font.pixelSize: 12
       }
@@ -2137,33 +2289,38 @@ ShellRoot {
             width: cell.w * grid.cellWidth - grid.spacing
             height: cell.h * grid.cellHeight - grid.spacing
             color: "#0b0b0b"
-            border.width: cameraIndex === shell.selectedIndex && hintTimer.running ? 2 : 0
-            border.color: "#ffffff"
 
             // Live, or (in the timeline window) the recording at the
             // playhead. Going back to live reconnects the stream.
             Loader {
               anchors.fill: parent
-              anchors.margins: tile.border.width
               active: !shell.reviewing
               sourceComponent: Stream {
                 url: tile.modelData.grid || ""
                 uid: tile.modelData.uid || ""
                 quality: shell.gridQuality
+                suspended: !grid.visible
                 snapshot: shell.snapshotDir ? "file://" + shell.snapshotDir + "/" + tile.modelData.uid + ".jpg" : ""
               }
             }
 
             Loader {
               anchors.fill: parent
-              anchors.margins: tile.border.width
               active: shell.reviewing
               sourceComponent: Playback {
                 uid: tile.modelData.uid || ""
                 quality: shell.playbackQuality
                 slot: "grid"
-                active: grid.visible
+                active: grid.visible && !shell.locked
               }
+            }
+
+            // Selection border overlay so showing/hiding hints never resizes video.
+            Rectangle {
+              anchors.fill: parent
+              color: "transparent"
+              border.width: tile.cameraIndex === shell.selectedIndex && hintTimer.running ? 2 : 0
+              border.color: "#ffffff"
             }
 
             Text {
@@ -2199,7 +2356,7 @@ ShellRoot {
             MouseArea {
               anchors.fill: parent
               hoverEnabled: true
-              onPositionChanged: { shell.selectedIndex = tile.cameraIndex; hintTimer.restart() }
+              onPositionChanged: { shell.selectedIndex = tile.cameraIndex; shell.nudgeHints() }
               onClicked: shell.focusCamera(tile.cameraIndex)
             }
           }
@@ -2233,6 +2390,7 @@ ShellRoot {
               quickQuality: shell.focusQuality !== "low" ? "low" : ""
               slot: "focus"
               playAudio: true
+              active: !shell.locked
             }
           }
 
@@ -2249,7 +2407,7 @@ ShellRoot {
               id: focusLabel
               textFormat: Text.PlainText
               anchors.centerIn: parent
-              text: (shell.reviewing ? "REC " + shell.clockText(shell.playhead, false) + "  ·  " : "● ")
+              text: (shell.reviewing ? "REC " + shell.clockText(shell.playheadSec, false) + "  ·  " : "● ")
                     + (shell.focusedCamera ? shell.focusedCamera.name : "")
                     + (shell.multiConsole && shell.focusedCamera ? "  ·  " + shell.focusedCamera.consoleName : "")
                     + (shell.muted ? "  ·  muted" : "")
