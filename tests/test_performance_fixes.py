@@ -5,7 +5,9 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -280,9 +282,75 @@ class CmdStreamsTests(unittest.TestCase):
              mock.patch("sys.stdout", buf):
             h.cmd_streams(args)
 
-        out = json.loads(buf.getvalue())
+        out = {line["uid"]: line for line in map(json.loads, buf.getvalue().splitlines())}
         self.assertEqual(set(out.keys()), {"c1_cam1", "c1_cam2"})
         self.assertEqual({cid for cid, _ in seen}, {"cam1", "cam2"})
+        self.assertTrue(all(line["vouched"] for line in out.values()))
+
+    def run_streams(self, cameras, stream_url, relay):
+        config = {"consoles": [
+            {"id": "c1", "name": "C1", "host": "127.0.0.1", "apiKey": "k", "certSha256": "a" * 64},
+            {"id": "c2", "name": "C2", "host": "127.0.0.2", "apiKey": "k", "certSha256": "b" * 64},
+        ]}
+
+        class FakeProtect:
+            def __init__(self, console, _cfg):
+                self.console = console
+
+            def stream_url(self, camera_id, quality):
+                return stream_url(self.console["id"], camera_id)
+
+            def close(self):
+                pass
+
+        args = type("Args", (), {"cameras": cameras, "quality": "low"})()
+        lines = []
+
+        class Out(io.StringIO):
+            def write(self, text):
+                for line in filter(None, text.splitlines()):
+                    lines.append((time.monotonic(), json.loads(line)))
+                return len(text)
+        with mock.patch.object(h, "require_config", return_value=config), \
+             mock.patch.object(h, "Protect", FakeProtect), \
+             mock.patch.object(h, "_ensure_relay", side_effect=relay), \
+             mock.patch.object(h, "relay_guard", return_value=mock.MagicMock(__enter__=lambda s: None, __exit__=lambda *a: None)), \
+             mock.patch("sys.stdout", Out()):
+            started = time.monotonic()
+            h.cmd_streams(args)
+        return started, lines
+
+    def test_streams_vouch_only_for_addresses_on_the_relay_running_now(self):
+        # The relay was replaced after the first address was made: that
+        # address names the old port, and is not vouched for.
+        def url(console_id, camera_id):
+            port = 55400 if camera_id == "old" else 55500
+            return f"rtsp://127.0.0.1:{port}/tok/{console_id}/{camera_id}"
+        _, lines = self.run_streams(["c1_old", "c1_new"], url, lambda: {"port": 55500, "token": "tok"})
+        vouched = {line["uid"]: line["vouched"] for _, line in lines}
+        self.assertEqual(vouched, {"c1_old": False, "c1_new": True})
+
+    def test_streams_vouch_for_nothing_when_the_relay_cannot_be_confirmed(self):
+        def gone():
+            raise h.ProtectError("the stream relay did not start")
+        _, lines = self.run_streams(["c1_cam"], lambda c, i: f"rtsp://127.0.0.1:55400/tok/{c}/{i}", gone)
+        self.assertEqual([line["vouched"] for _, line in lines], [False])
+
+    def test_a_slow_console_holds_back_only_its_own_cameras(self):
+        def url(console_id, camera_id):
+            if console_id == "c2":
+                time.sleep(1.5)
+            return f"rtsp://127.0.0.1:55400/tok/{console_id}/{camera_id}"
+        started, lines = self.run_streams(["c2_slow", "c1_fast"], url, lambda: {"port": 55400, "token": "tok"})
+        when = {line["uid"]: at - started for at, line in lines}
+        self.assertLess(when["c1_fast"], 0.8)
+        self.assertGreaterEqual(when["c2_slow"], 1.4)
+
+    def test_streams_answer_every_camera_asked_about(self):
+        def url(console_id, camera_id):
+            raise h.ProtectError("no such camera")
+        _, lines = self.run_streams(["c1_a", "c1_b"], url, lambda: {"port": 55400, "token": "tok"})
+        self.assertEqual(sorted((line["uid"], line["url"]) for _, line in lines), [("c1_a", ""), ("c1_b", "")])
 
 
 class ConfigPrefsAndCleanupTests(unittest.TestCase):
@@ -400,3 +468,99 @@ class ConfigPrefsAndCleanupTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StopAndBudgetTests(unittest.TestCase):
+    def test_sigterm_never_waits_on_the_servers_lock(self):
+        # The stop signal can land while the main thread holds the lock;
+        # the way out must not take it, or the helper never ends.
+        script = f"""
+import os, signal, sys, tempfile
+sys.path.insert(0, {str(ROOT / "tests")!r})
+from helpers import helper as h
+server = h.TimelineServer({{"consoles": []}}, out=open(os.devnull, "w"), folder=tempfile.mkdtemp())
+def leave(code):
+    server.cleanup(leaving=True)
+    os._exit(code)
+signal.signal(signal.SIGTERM, lambda *_: leave(143))
+with server.lock:
+    os.kill(os.getpid(), signal.SIGTERM)
+    x = 1
+print("not reached")
+"""
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, 143)
+
+    def test_a_retry_gets_only_what_is_left_of_the_deadline(self):
+        # The first try on a kept-alive connection fails late; the retry on
+        # a fresh one must not be given the whole deadline again.
+        class Conn:
+            sock, _expired = object(), False
+            def request(self, *a, **k):
+                time.sleep(1.2)
+                raise ConnectionResetError("reset")
+            def finish(self):
+                pass
+        given = []
+
+        class Pool:
+            def acquire(self, timeout, deadline, reusable=True):
+                given.append(deadline)
+                return Conn(), len(given) == 1
+            def release(self, *a):
+                pass
+        p = object.__new__(h.Protect)
+        p.host, p.key, p.timeout, p._pool = "console", "k", 1, Pool()
+        with self.assertRaises(h.ProtectError):
+            p._send("GET", "/a", None, None, deadline=4)
+        self.assertEqual(len(given), 2)
+        self.assertLessEqual(given[1], 4 - 1.2 + 0.05)
+        # With less than RETRY_NEEDS left, no second try at all.
+        given.clear()
+        with self.assertRaises(h.ProtectError):
+            p._send("GET", "/a", None, None, deadline=2.5)
+        self.assertEqual(len(given), 1)
+
+
+class JpegPaddingTests(unittest.TestCase):
+    def test_padding_is_bounded_and_cheap(self):
+        picture = h.is_complete_jpeg
+        body = b"\xff\xd8" + b"\0" * (16 * 1024 * 1024)
+        started = time.process_time()
+        self.assertFalse(picture(body))
+        self.assertLess(time.process_time() - started, 0.3)
+        # Up to JPEG_MAX_PADDING of zeros after the end marker is still a
+        # picture to look at (jpeg_size_ok decides the rest).
+        with mock.patch.object(h, "jpeg_size_ok", return_value=True):
+            self.assertTrue(picture(b"\xff\xd8xx\xff\xd9" + b"\0" * h.JPEG_MAX_PADDING))
+            self.assertFalse(picture(b"\xff\xd8xx\xff\xd9" + b"\0" * (h.JPEG_MAX_PADDING + 1)))
+            self.assertTrue(picture(b"\xff\xd8\xff\xd9"))
+
+
+class TimelineConfigTests(unittest.TestCase):
+    def test_an_older_config_never_replaces_a_newer_one(self):
+        server = h.TimelineServer({"consoles": []}, out=io.StringIO(), folder=tempfile.mkdtemp())
+        stamps = iter([1, 2])
+        loads = iter([{"consoles": [{"id": "older"}]}, {"consoles": [{"id": "newer"}]}])
+        gate = threading.Event()
+        order = []
+
+        def load_config(api_keys=True):
+            config = next(loads)
+            order.append(config["consoles"][0]["id"])
+            if config["consoles"][0]["id"] == "older":
+                gate.wait(1)        # the older load is slow
+            return config
+        with mock.patch.object(server, "stamp", side_effect=lambda: next(stamps, 2)), \
+             mock.patch.object(h, "load_config", load_config), \
+             mock.patch.object(h, "demo_on", return_value=False):
+            first = threading.Thread(target=server.refresh_config)
+            first.start()
+            time.sleep(0.2)
+            second = threading.Thread(target=server.refresh_config)
+            second.start()
+            time.sleep(0.2)
+            gate.set()
+            first.join(5)
+            second.join(5)
+        self.assertEqual([c["id"] for c in server.config["consoles"]], ["newer"])

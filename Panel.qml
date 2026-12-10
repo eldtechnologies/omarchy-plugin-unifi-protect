@@ -1161,17 +1161,27 @@ Panel {
     property real startedAt: 0
     running: false
     command: [root.cli, "events", "--follow-parent"]
+    property real endedAt: 0
     onStarted: {
       startedAt = Date.now()
       eventsRestartTimer.stop()
     }
-    onExited: {
-      if (Date.now() - startedAt > 30000) eventsRestartTimer.backoffMs = 5000
-      if (root.configured && root.armedCount > 0) {
-        eventsRestartTimer.interval = eventsRestartTimer.backoffMs
-        eventsRestartTimer.backoffMs = Math.min(60000, eventsRestartTimer.backoffMs * 2)
-        eventsRestartTimer.restart()
-      }
+    // Ended, or never started (the helper gone, as while the plugin's
+    // files are replaced: then there is no exited, only this). Either
+    // way it is tried again, sooner if it had run a good while.
+    onRunningChanged: if (!running) Qt.callLater(root.eventsEnded)
+  }
+
+  function eventsEnded() {
+    if (eventsProcess.running || eventsRestartTimer.running) return
+    var ranWell = eventsProcess.startedAt > eventsProcess.endedAt
+                  && Date.now() - eventsProcess.startedAt > 30000
+    eventsProcess.endedAt = Date.now()
+    if (ranWell) eventsRestartTimer.backoffMs = 5000
+    if (root.configured && root.armedCount > 0) {
+      eventsRestartTimer.interval = eventsRestartTimer.backoffMs
+      eventsRestartTimer.backoffMs = Math.min(60000, eventsRestartTimer.backoffMs * 2)
+      eventsRestartTimer.restart()
     }
   }
 
@@ -1244,12 +1254,11 @@ Panel {
   Process {
     id: pollProcess
     running: false
-    command: [root.cli, "poll", "--print"]
-    stdout: StdioCollector { id: pollOut }
-    onExited: function(exitCode) {
-      if (exitCode === 0 && pollOut.text.trim() !== "") root.applyState(pollOut.text)
-      else stateFile.reload()
-    }
+    // The state comes back by way of the file, read with its size limit
+    // (stateFile); what a command prints is not collected here, where it
+    // would be held whole in the shell's process.
+    command: [root.cli, "poll"]
+    onExited: stateFile.reload()
   }
 
   // Background poll for the bar's health colour while the panel is closed.

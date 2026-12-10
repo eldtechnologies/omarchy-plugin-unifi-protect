@@ -42,34 +42,70 @@ ShellRoot {
     freshUrls = copy
   }
 
-  // Coalesced stream refresh: when multiple tiles wake at once (unlock,
-  // page turn, return from enlarged/timeline), resolve all of them in one
-  // `eld-unifi-protect streams` process instead of spawning N processes.
-  property var streamBatchQueue: ({})
-  property string streamBatchQuality: ""
-  property var streamBatchPending: ({})
+  // Coalesced stream refresh: tiles that wake at once (unlock, page turn,
+  // return from enlarged/timeline) are asked about together, in one
+  // `eld-unifi-protect streams` run per console and quality, so a console
+  // slow to answer holds back only its own cameras. The helper prints one
+  // line per camera as it is found and ends itself within 25 s
+  // (STREAMS_SECONDS); a run not done in 30 s is killed here.
+  property var streamBatchQueue: ({})     // "console|quality" -> {uid: [callbacks]}
+  property var streamBatchRunning: ({})   // "console|quality" -> true
+
+  function streamBatchGroup(uid, quality) {
+    var at = uid.indexOf("_")
+    return (at > 0 ? uid.slice(0, at) : uid) + "|" + quality
+  }
 
   function queueStreamRefresh(uid, quality, callback) {
-    if (!streamBatchQueue[quality]) streamBatchQueue[quality] = {}
-    if (!streamBatchQueue[quality][uid]) streamBatchQueue[quality][uid] = []
-    streamBatchQueue[quality][uid].push(callback)
-    if (!streamBatchProcess.running && Object.keys(streamBatchPending).length === 0) streamBatchTimer.restart()
+    var group = streamBatchGroup(uid, quality)
+    if (!streamBatchQueue[group]) streamBatchQueue[group] = {}
+    if (!streamBatchQueue[group][uid]) streamBatchQueue[group][uid] = []
+    streamBatchQueue[group][uid].push(callback)
+    streamBatchTimer.restart()
   }
 
   function flushStreamBatch() {
-    if (streamBatchProcess.running || Object.keys(streamBatchPending).length > 0 || shell.cli === "") return
-    var qualities = Object.keys(streamBatchQueue)
-    if (qualities.length === 0) return
-    var quality = qualities[0]
-    var pending = streamBatchQueue[quality]
-    delete streamBatchQueue[quality]
+    var groups = Object.keys(streamBatchQueue)
+    for (var i = 0; i < groups.length; i++) {
+      var group = groups[i]
+      if (streamBatchRunning[group]) continue     // started when that run ends
+      var pending = streamBatchQueue[group]
+      delete streamBatchQueue[group]
+      var uids = Object.keys(pending)
+      if (uids.length === 0) continue
+      if (shell.cli === "") { answerStreams(group.split("|")[1], pending); continue }
+      var quality = group.split("|")[1]
+      var run = streamBatchRun.createObject(shell, { group: group, quality: quality, pending: pending })
+      if (!run) { answerStreams(quality, pending); continue }
+      streamBatchRunning[group] = true
+      run.command = [shell.cli, "streams", "--quality", quality, "--"].concat(uids)
+      run.running = true
+      run.begin()
+    }
+  }
+
+  // Every camera still waiting gets "" (a failure: its tile retries).
+  function answerStreams(quality, pending) {
     var uids = Object.keys(pending)
-    if (uids.length === 0) { flushStreamBatch(); return }
-    streamBatchQuality = quality
-    streamBatchPending = pending
-    streamBatchProcess.command = [shell.cli, "streams", "--quality", quality, "--"].concat(uids)
-    streamBatchProcess.running = true
-    streamBatchWait.restart()
+    for (var i = 0; i < uids.length; i++) answerStream(quality, pending[uids[i]], uids[i], "", false)
+  }
+
+  // One camera's answer, to every tile that asked for it.
+  function answerStream(quality, callbacks, uid, raw, vouched) {
+    var fresh = typeof raw === "string" ? raw.trim() : ""
+    var validRtsp = /^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(fresh)
+    var validFile = fresh.indexOf("file:///") === 0
+    var key = uid + "|" + quality
+    // Only the helper's own word that the relay is running vouches; an
+    // address it did not vouch for is asked about again (a failure).
+    if (validRtsp && vouched !== true) { fresh = ""; validRtsp = false }
+    if (validRtsp) shell.vouchedAt[key] = Date.now()
+    // The tiles first: one already on this address starts now. Then a new
+    // address, which starts the others by way of their playUrl.
+    for (var j = 0; j < (callbacks || []).length; j++) {
+      try { callbacks[j](validRtsp || validFile ? fresh : "") } catch (error) { }
+    }
+    if (validRtsp && fresh !== shell.freshUrls[key]) shell.setFreshUrl(key, fresh)
   }
 
   Timer {
@@ -79,68 +115,66 @@ ShellRoot {
     onTriggered: shell.flushStreamBatch()
   }
 
-  Timer {
-    id: streamBatchWait
-    interval: 30000
-    repeat: false
-    onTriggered: {
-      if (streamBatchProcess.running) {
-        streamBatchProcess.signal(9)
-      } else if (Object.keys(shell.streamBatchPending).length > 0) {
-        var pending = shell.streamBatchPending
-        shell.streamBatchQuality = ""
-        shell.streamBatchPending = ({})
-        var uids = Object.keys(pending)
-        for (var i = 0; i < uids.length; i++) {
-          var cbs = pending[uids[i]] || []
-          for (var j = 0; j < cbs.length; j++) {
-            try { cbs[j]("") } catch (error) { }
-          }
-        }
-        if (Object.keys(shell.streamBatchQueue).length > 0) streamBatchTimer.restart()
+  Component {
+    id: streamBatchRun
+    Scope {
+      id: run
+      property string group: ""
+      property string quality: ""
+      property var pending: ({})
+      property bool done: false
+      property alias command: proc.command
+      property alias running: proc.running
+
+      function begin() { wait.restart() }
+
+      function take(line) {
+        var answer = null
+        try { answer = JSON.parse(line) } catch (error) { return }
+        if (!answer || typeof answer !== "object" || typeof answer.uid !== "string") return
+        if (!Object.prototype.hasOwnProperty.call(run.pending, answer.uid)) return
+        var callbacks = run.pending[answer.uid]
+        delete run.pending[answer.uid]
+        shell.answerStream(run.quality, callbacks, answer.uid, answer.url, answer.vouched)
       }
+
+      // Exactly once: whatever was not answered fails, and the next run
+      // for this console and quality may start.
+      function finish() {
+        if (done) return
+        done = true
+        wait.stop()
+        var pending = run.pending
+        run.pending = ({})
+        delete shell.streamBatchRunning[run.group]
+        shell.answerStreams(run.quality, pending)
+        if (shell.streamBatchQueue[run.group]) streamBatchTimer.restart()
+        run.destroy()
+      }
+
+      Process {
+        id: proc
+        // Lines are short; a longer one is no answer of ours.
+        stdout: SplitParser { onRead: function(line) { if (line.length <= 4096) run.take(line) } }
+        onExited: run.finish()
+        // One that could not even be started (the plugin's files replaced
+        // under an open window) gives no exit, only this.
+        onRunningChanged: if (!running && !run.done) notStarted.restart()
+      }
+
+      // Killed after 30 s; the helper ends itself after 25 (STREAMS_SECONDS).
+      Timer {
+        id: wait
+        interval: 30000
+        onTriggered: {
+          if (proc.running) proc.signal(9)
+          else run.finish()
+        }
+      }
+      Timer { id: notStarted; interval: 2000; onTriggered: run.finish() }
     }
   }
 
-  Process {
-    id: streamBatchProcess
-    stdout: StdioCollector { id: streamBatchOut }
-    onExited: function(exitCode) {
-      streamBatchWait.stop()
-      var quality = shell.streamBatchQuality
-      var pending = shell.streamBatchPending
-      shell.streamBatchQuality = ""
-      shell.streamBatchPending = ({})
-      var resolved = {}
-      if (exitCode === 0) {
-        try { resolved = JSON.parse(streamBatchOut.text) || {} } catch (error) { resolved = {} }
-      }
-      var nowMs = Date.now()
-      var updated = null
-      var uids = Object.keys(pending)
-      for (var i = 0; i < uids.length; i++) {
-        var uid = uids[i]
-        var raw = Object.prototype.hasOwnProperty.call(resolved, uid) ? resolved[uid] : ""
-        var fresh = typeof raw === "string" ? raw.trim() : ""
-        var validRtsp = /^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(fresh)
-        var validFile = fresh.indexOf("file:///") === 0
-        var key = uid + "|" + quality
-        if (validRtsp) {
-          shell.vouchedAt[key] = nowMs
-          if (fresh !== shell.freshUrls[key]) {
-            if (!updated) updated = Object.assign({}, shell.freshUrls)
-            updated[key] = fresh
-          }
-        }
-        var cbs = pending[uid] || []
-        for (var j = 0; j < cbs.length; j++) {
-          try { cbs[j](validRtsp || validFile ? fresh : "") } catch (error) { }
-        }
-      }
-      if (updated) shell.freshUrls = updated
-      if (Object.keys(shell.streamBatchQueue).length > 0) streamBatchTimer.restart()
-    }
-  }
   // When the helper last said the relay behind an address is running: for
   // every address at once as the last thing before it wrote this window's
   // config (its own time, in the config; none there means not vouched
@@ -963,7 +997,10 @@ ShellRoot {
     }
 
     // Another camera (the enlarged view flips) starts afresh.
-    onKeyChanged: { failures = 0; retry.stop(); refreshSerial++; refreshing = false }
+    // Its address may change in the same flip, before or after the key: an
+    // answer still on the way is for the camera before, and is dropped (the
+    // serial), so the new one is connected once both have settled.
+    onKeyChanged: { failures = 0; retry.stop(); refreshSerial++; refreshing = false; Qt.callLater(stream.connect) }
     onPlayUrlChanged: connect()
     Component.onCompleted: connect()
 

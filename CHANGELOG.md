@@ -3,6 +3,64 @@
 All notable changes to this plugin. The version is set in `manifest.json`;
 `eld-unifi-protect --version` reads it from there.
 
+## 0.7.4 — 2026-12-10
+
+Faster, lighter on the desktop, and the same guarantees as 0.7.3. A review
+of the performance work found places where it had loosened them; those are
+put back here, each with a test.
+
+### Changed
+
+- **The helper starts in about half the time.** `bin/eld-unifi-protect` is
+  now a small launcher run as `python3 -IS`; the code is in
+  `bin/eld_unifi_protect_core.py` beside it, compiled once by the
+  installer, and the parts of the standard library only some commands need
+  are loaded by those commands.
+- **Fewer connections to the console.** A request that only reads reuses
+  a connection to the same console that has been idle for under 25
+  seconds (a sign-in or a change always gets its own), and the TLS setup
+  is made once per process. The
+  certificate's fingerprint is still checked on every new connection.
+- **Lighter on the shell.** The panel keeps camera tiles in place across
+  refreshes instead of rebuilding them, draws only the alerts in view,
+  decodes pictures only for tiles that show, and runs nothing for the grid
+  while it is not showing. The wall and timeline pause their clocks and
+  hidden streams while the session is locked or a camera is enlarged, and
+  redraw the timeline only when something moved a pixel.
+- **The wall asks for its cameras' addresses together:** one helper run
+  per console and quality, not one per tile. Each camera's answer comes as
+  soon as its console gives it, so a console slow to answer holds back
+  only its own cameras, and a run ends itself within 25 seconds.
+- The alert listener is restarted with a growing wait when it ends,
+  instead of every five seconds.
+
+### Security
+
+- **A second try is given what is left of the request's time**, not the
+  whole again: a console that fails a reused connection late can no longer
+  stretch a request past its 90 seconds. With under two seconds left there
+  is no second try.
+- **The wall connects straight away only to addresses the helper vouches
+  for:** each answer says whether its address is on the relay the helper
+  found running as the last thing before answering. One that is not is
+  asked about again, never connected to on trust.
+- **The timeline's helper always ends when told to stop.** Its way out
+  no longer takes a lock that the work it interrupted may be holding.
+- **The panel reads camera state only by way of the state file,** with
+  its size limit, not from what the helper prints.
+- **An older config never replaces a newer one** in the timeline's helper,
+  so a login just removed is not used again.
+- **A camera picture padded with zeros is checked in bounded time**: at
+  most 64 KiB of padding is allowed after the picture's end.
+- **"Watch live" from a notification** waits at most ten seconds for the
+  shell to take it.
+- A console removed from the setup takes its alerts and pictures along at
+  once, not at the next event.
+- The wall's enlarged camera starts again after flipping to another camera
+  while an answer was on its way, and tiles keep retrying when the helper
+  cannot be started (as while the plugin is being updated), as does the
+  alert listener.
+
 ## 0.7.3 — 2026-12-06
 
 A security review of the whole plugin, after the marketplace's review of

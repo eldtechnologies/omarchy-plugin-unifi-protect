@@ -720,6 +720,12 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
                 )
 
 
+# A GET that failed on a kept-alive connection (the console closed it while
+# idle) is tried once more on a fresh one, with what is left of its time;
+# with less than this left it is not tried again.
+RETRY_NEEDS = 2.0
+
+
 class _ConnPool:
     """Thread-safe bounded keep-alive pool of PinnedHTTPSConnections for one host."""
 
@@ -1677,14 +1683,20 @@ def is_complete_jpeg(data):
     """True for a whole JPEG: start-of-image first, end-of-image last.
 
     Some cameras pad the file after the end marker, so trailing zero bytes
-    are allowed.
+    are allowed: up to JPEG_MAX_PADDING of them, looked at at C speed (a
+    body of nothing but padding, as long as a response may be, costs no
+    more to refuse than a picture to accept).
     """
     if not data or len(data) < 4 or data[0] != 0xFF or data[1] != 0xD8:
         return False
-    end = len(data)
-    while end > 2 and data[end - 1] == 0:
-        end -= 1
-    return end >= 4 and data[end - 2] == 0xFF and data[end - 1] == 0xD9 and jpeg_size_ok(data)
+    window = bytes(memoryview(data)[-(JPEG_MAX_PADDING + 2):])
+    tail = window.rstrip(b"\0")
+    end = len(data) - (len(window) - len(tail))     # where the padding begins
+    return (end >= 4 and len(tail) >= 2 and tail[-2] == 0xFF and tail[-1] == 0xD9
+            and jpeg_size_ok(data))
+
+
+JPEG_MAX_PADDING = 64 * 1024
 
 
 JPEG_MAX_SIDE = 8192            # pixels; the largest cameras are about 4000 across
@@ -2422,6 +2434,9 @@ class AlertListener:
             return
         self.prefs_stamp = stamp
         self.config = load_config() or {"consoles": []}
+        # A console removed takes its alerts, status and pictures along at
+        # the next save: made now, not when the next event comes.
+        self.dirty = True
         prefs = load_prefs()
         self.armed = armed_cameras(self.config, prefs)
         self.notify_enabled = prefs["notify"]
@@ -2655,11 +2670,20 @@ class AlertListener:
         finally:
             self.listening -= listen
         if chosen == "live" and shutil.which("omarchy-shell"):
-            # Open the panel on this camera's live view.
+            # Open the panel on this camera's live view; a shell that does
+            # not take it within a while (stuck itself) is not waited on.
             proc = await asyncio.create_subprocess_exec(
                 "omarchy-shell", PLUGIN_ID, "live", camera["uid"],
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-            await proc.wait()
+            try:
+                await asyncio.wait_for(proc.wait(), SHELL_CALL_SECONDS)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
 
     async def watch_console(self, console_id):
         backoff = 2
@@ -2726,6 +2750,9 @@ class AlertListener:
                 self.ack_stamp = ack
                 self.save()
             await asyncio.sleep(5)
+
+
+SHELL_CALL_SECONDS = 10     # for `omarchy-shell` to take "open live view"
 
 
 def plugin_gone():
@@ -3225,8 +3252,14 @@ class Protect:
         if body is not None:
             payload = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
+        began = time.monotonic()
         for attempt in range(2):
-            conn, reused = self._pool.acquire(self.timeout, deadline, reusable=(method == "GET"))
+            # One deadline for both tries, by the clock: a retry on a fresh
+            # connection is given what is left, never the whole again.
+            left = deadline - (time.monotonic() - began)
+            if attempt and left < RETRY_NEEDS:
+                raise ProtectError(f"cannot reach {self.host}: no answer in time")
+            conn, reused = self._pool.acquire(self.timeout, left, reusable=(method == "GET"))
             response = None
             try:
                 conn.request(method, url, body=payload, headers=headers)
@@ -3911,8 +3944,14 @@ class ProtectSession:
             headers["Content-Type"] = "application/json"
         if stop is None:
             stop = getattr(WORK, "stop", None)      # the request this thread works on
+        began = time.monotonic()
         for attempt in range(2):
-            conn, reused = self._pool.acquire(timeout or self.timeout, deadline, reusable=(method == "GET"))
+            # One deadline for both tries, by the clock: a retry on a fresh
+            # connection is given what is left, never the whole again.
+            left = deadline - (time.monotonic() - began)
+            if attempt and left < RETRY_NEEDS:
+                raise ProtectError(f"cannot reach {self.host}: no answer in time")
+            conn, reused = self._pool.acquire(timeout or self.timeout, left, reusable=(method == "GET"))
             if stop:
                 # Before anything is sent: a stop reaches the request while it
                 # connects and while it waits for the console's first byte.
@@ -5091,6 +5130,7 @@ class TimelineServer:
         self.out = out or sys.stdout
         self.folder = folder or os.path.join(TIMELINE_DIR, str(os.getpid()))
         self.out_lock = threading.Lock()
+        self.refresh_lock = threading.Lock()     # see refresh_config
         self.lock = threading.Lock()
         self.sessions = {}      # console id -> (session, made at)
         self.clip_locks = {}    # path -> [lock, users]
@@ -5161,7 +5201,16 @@ class TimelineServer:
         this process; nor do those of the other kind when demo mode is
         switched. One that cannot be read is tried again for a while (it
         may be being rewritten), and then counts as empty too.
+
+        One thread at a time (refresh_lock), the stamp read after it is
+        taken: two threads could otherwise each load a config, and the one
+        loaded first, now older, be put in place after the newer one. The
+        config is loaded outside self.lock, which the main thread needs.
         """
+        with self.refresh_lock:
+            self._refresh_config()
+
+    def _refresh_config(self):
         stamp, demo = self.stamp(), demo_on()
         with self.lock:
             if demo == self.demo and (demo or stamp == self.config_stamp):
@@ -5667,17 +5716,24 @@ class TimelineServer:
             stop.now("cancelled")
         self.reply(request.get("id"), ok=True, found=bool(withdrawn or stop is not None))
 
-    def cleanup(self):
-        with self.lock:
-            sessions = list(self.sessions.values())
-            self.sessions.clear()
-        for session, _ in sessions:
-            close = getattr(session, "close", None)
-            if close is not None:
-                try:
-                    close()
-                except Exception:
-                    pass
+    def cleanup(self, leaving=False):
+        """Its own folder goes, and a half-written save.
+
+        leaving: called from the stop signal, just before the process ends.
+        Then nothing is waited for: no lock (the interrupted main thread may
+        hold one), and no pooled connection closed (the exit closes them).
+        """
+        if not leaving:
+            with self.lock:
+                sessions = list(self.sessions.values())
+                self.sessions.clear()
+            for session, _ in sessions:
+                close = getattr(session, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except Exception:
+                        pass
         shutil.rmtree(self.folder, ignore_errors=True)
         # A save cut off as the window closed: its half-written file goes.
         if self.saved_to:
@@ -5705,11 +5761,15 @@ def cmd_timeline_serve(args):
     os.makedirs(TIMELINE_DIR, mode=0o700, exist_ok=True)
     sweep_timeline_dirs()
     server = TimelineServer(config)
+    # Loaded now, not first in the signal handler below: an import there
+    # could wait on an import lock the interrupted thread holds.
+    shutil.rmtree, shutil.copyfileobj
 
     def leave(code):
         # Without waiting for exports under way: the window is gone, and a
-        # newer one may be starting. Only this server's own folder goes.
-        server.cleanup()
+        # newer one may be starting. Only this server's own folder goes, and
+        # no lock is taken on the way (see cleanup).
+        server.cleanup(leaving=True)
         os._exit(code)
 
     signal.signal(signal.SIGTERM, lambda *_: leave(143))
@@ -6965,52 +7025,104 @@ def cmd_stream(args):
             close()
 
 
+# The wall kills a `streams` run it has waited 30 s for (streamBatchWait in
+# wall/shell.qml); the run ends itself before that, with what it has.
+STREAMS_SECONDS = 25
+STREAMS_START = 15          # no camera's lookup is begun later than this
+
+
 def cmd_streams(args):
-    """Resolve multiple camera stream URLs in one invocation (JSON {uid: url})."""
-    config = require_config()
-    by_id = {c["id"]: c for c in config["consoles"]}
+    """Stream addresses for several cameras, one JSON line per camera as each is found.
+
+    {"uid": ..., "url": ..., "vouched": bool} for each camera asked about
+    that could be looked up ("url" is "" when it could not). Lines come as
+    each console answers, so a slow console holds back only its own
+    cameras, and the run ends after STREAMS_SECONDS whatever is left.
+
+    "vouched" is this helper's word that the relay behind the address is
+    running: looked at as the last thing before the line is printed, and
+    the address must be on that very relay. The window connects to a
+    vouched address straight away for a while; one not vouched it asks
+    about again.
+    """
     wanted = []
     clients = {}
-    out = {}
+    lines = queue.Queue()
+
+    def out_of_time(*_):
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError, RuntimeError):
+            pass        # a line cut off mid-write is not JSON: the window drops it
+        os._exit(0)     # without waiting for lookups still under way
+    # Ends on time even while a lookup holds the main thread (a lock).
+    previous = signal.signal(signal.SIGALRM, out_of_time)
+    signal.setitimer(signal.ITIMER_REAL, STREAMS_SECONDS)   # the keyring's answer included
     try:
-        for uid in dict.fromkeys(args.cameras):
-            console_id, sep, camera_id = str(uid).partition("_")
-            if not sep or not CAMERA_ID.fullmatch(camera_id):
-                continue
-            console = by_id.get(console_id)
-            if console is None:
-                continue
-            if console_id not in clients:
-                try:
-                    clients[console_id] = Protect(console, config)
-                except ProtectError:
-                    continue
-            wanted.append({"uid": uid, "console": console_id, "id": camera_id})
-
-        def resolve_one(item):
-            try:
-                return clients[item["console"]].stream_url(item["id"], args.quality)
-            except ProtectError:
-                return None
-
-        budget = min(WALL_RESOLVE, 20)
-        for item, url in each_console(wanted, resolve_one, 2, budget):
-            if url:
-                out[item["uid"]] = url
-        # Renew the relay lease at the end of the batch so every returned URL
-        # shares a fresh lease even if one console took several seconds.
-        if any(isinstance(u, str) and u.startswith("rtsp://") for u in out.values()):
-            try:
-                with RELAY_START_LOCK, relay_guard():
-                    _ensure_relay()
-            except (ProtectError, OSError):
-                pass
+        config = require_config()
+        by_id = {c["id"]: c for c in config["consoles"]}
+        _streams(args, config, by_id, wanted, clients, lines)
     finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
         for client in clients.values():
             close = getattr(client, "close", None)
             if close:
                 close()
-    print(json.dumps(out))
+
+
+def _streams(args, config, by_id, wanted, clients, lines):
+    for uid in dict.fromkeys(args.cameras):
+        console_id, sep, camera_id = str(uid).partition("_")
+        if not sep or not CAMERA_ID.fullmatch(camera_id):
+            continue
+        console = by_id.get(console_id)
+        if console is None:
+            continue
+        if console_id not in clients:
+            try:
+                clients[console_id] = Protect(console, config)
+            except ProtectError:
+                continue
+        wanted.append({"uid": uid, "console": console_id, "id": camera_id})
+
+    def resolve_one(item):
+        try:
+            url = clients[item["console"]].stream_url(item["id"], args.quality)
+        except ProtectError:
+            url = None
+        lines.put((item, url))      # at once, not when its console is done
+        return url
+
+    def run_all():
+        try:
+            for _ in each_console(wanted, resolve_one, 2, STREAMS_START):
+                pass
+        finally:
+            lines.put(None)
+    threading.Thread(target=run_all, daemon=True).start()
+
+    answered = set()
+    while len(answered) < len(wanted):
+        got = lines.get()
+        if got is None:
+            break
+        item, url = got
+        answered.add(item["uid"])
+        url = url if isinstance(url, str) else ""
+        vouched = False
+        if url.startswith("rtsp://"):
+            try:
+                with RELAY_START_LOCK, relay_guard():
+                    relay = _ensure_relay()     # renews its lease
+                vouched = url.startswith(f"rtsp://127.0.0.1:{relay['port']}/{relay['token']}/")
+            except (ProtectError, OSError, KeyError):
+                vouched = False
+        print(json.dumps({"uid": item["uid"], "url": url, "vouched": vouched}), flush=True)
+    # Cameras each_console never began (their console's time was up).
+    for item in wanted:
+        if item["uid"] not in answered:
+            print(json.dumps({"uid": item["uid"], "url": "", "vouched": False}), flush=True)
 
 
 def mpv_command(player, sound=True):
