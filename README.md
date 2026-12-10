@@ -15,7 +15,7 @@ colour when an armed camera has seen something, turns that colour when a
 camera is offline, and gets a small dot when a console could not be reached
 on the last poll.
 
-Version 0.7.3 · [Changelog](CHANGELOG.md) · MIT licensed · by ELD Technologies
+Version 0.7.4 · [Changelog](CHANGELOG.md) · MIT licensed · by ELD Technologies
 
 ![The camera wall: six cameras live, maximized, with the Omarchy bar above](docs/screenshots/wall.jpg)
 
@@ -473,7 +473,8 @@ The plugin's own files:
 
 The Omarchy shell never speaks HTTP and never holds an API key: a key typed
 into the panel goes straight to the helper on stdin. The helper
-`bin/eld-unifi-protect` talks to the Protect Integration API
+`bin/eld-unifi-protect` (a small launcher; the code is in
+`bin/eld_unifi_protect_core.py`, beside it) talks to the Protect Integration API
 (`/proxy/protect/integration/v1`), writes camera state and snapshots to disk,
 and resolves stream URLs. The panel watches those files and plays the
 streams.
@@ -594,8 +595,8 @@ off, and your notification history may keep pictures of past alerts.
 `./install.sh --link` symlinks your checkout into the plugin directory. The
 shell's file watcher does not follow that symlink, so after editing
 `Panel.qml` or `BarWidget.qml`, run `omarchy restart shell`. Changes to
-`bin/eld-unifi-protect` and `wall/shell.qml` take effect the next time they
-run.
+`bin/eld_unifi_protect_core.py` and `wall/shell.qml` take effect the next time
+they run.
 
 The version is set in `manifest.json` only; `eld-unifi-protect --version` reads
 it from there. Record changes in `CHANGELOG.md`.

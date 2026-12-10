@@ -1809,6 +1809,10 @@ class RecordingsAgainstFakeConsole(unittest.TestCase):
                                       kwargs={"wait": True})
             thread.start()
             self.assertTrue(begun.wait(5))
+            # "a" can begin before the server has read "b": wait for both.
+            waited = time.monotonic()
+            while "b" not in server.stops and time.monotonic() - waited < 5:
+                time.sleep(0.01)
             # One waiting (a console exports one save at a time), one under way.
             server.admit({"id": "c1", "op": "cancel", "save": "b"})
             server.admit({"id": "c2", "op": "cancel", "save": "a"})

@@ -30,6 +30,8 @@ else
     install -m 644 "$source_dir/$file" "$plugin_dir/$file"
   done
   install -m 755 "$source_dir/bin/eld-unifi-protect" "$plugin_dir/bin/eld-unifi-protect"
+  install -m 644 "$source_dir/bin/eld_unifi_protect_core.py" "$plugin_dir/bin/eld_unifi_protect_core.py"
+  /usr/bin/python3 -IS -m compileall -q "$plugin_dir/bin" || true
   mkdir -p "$plugin_dir/mpv"
   install -m 644 "$source_dir/mpv/input.conf" "$plugin_dir/mpv/input.conf"
   mkdir -p "$plugin_dir/wall"

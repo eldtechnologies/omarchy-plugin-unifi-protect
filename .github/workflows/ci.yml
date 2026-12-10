@@ -23,7 +23,7 @@ jobs:
           python-version: "3.13"
 
       - name: Compile the helper
-        run: python -m py_compile bin/eld-unifi-protect
+        run: python -m py_compile bin/eld-unifi-protect bin/eld_unifi_protect_core.py
 
       - name: Unit and relay tests
         run: python -W error::ResourceWarning -m unittest discover -s tests -v

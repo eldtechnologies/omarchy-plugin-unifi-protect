@@ -28,7 +28,7 @@ with open(os.path.join(SANDBOX, "xdg_config_home", "user-dirs.dirs"), "w") as ha
 
 
 def load_helper():
-    path = str(ROOT / "bin" / "eld-unifi-protect")
+    path = str(ROOT / "bin" / "eld_unifi_protect_core.py")
     loader = importlib.machinery.SourceFileLoader("eld_unifi_protect", path)
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)

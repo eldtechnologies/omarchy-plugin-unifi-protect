@@ -148,6 +148,67 @@ Panel {
 
   property var state: ({})
   property var snapIndex: ({})
+  property string lastStateText: ""
+  property string lastIndexText: ""
+  property var cameraByUid: ({})
+
+  ListModel { id: cameraListModel }
+
+  function syncCameraModel() {
+    var list = root.configured ? root.cameras : []
+    var map = {}
+    for (var m = 0; m < list.length; m++) map[list[m].uid] = list[m]
+    root.cameraByUid = map
+
+    for (var r = cameraListModel.count - 1; r >= 0; r--) {
+      if (!map[cameraListModel.get(r).uid]) cameraListModel.remove(r, 1)
+    }
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i]
+      var entry = {
+        uid: String(c.uid || ""),
+        name: String(c.name || ""),
+        consoleName: String(c.consoleName || ""),
+        online: c.online === true,
+        favorite: c.favorite === true,
+        hidden: c.hidden === true,
+        armed: Boolean(c.alerts && c.alerts.length > 0),
+        hiddenTile: root.isHidden(c)
+      }
+      if (i < cameraListModel.count) {
+        var cur = cameraListModel.get(i)
+        if (cur.uid !== entry.uid) {
+          var found = -1
+          for (var j = i + 1; j < cameraListModel.count; j++) {
+            if (cameraListModel.get(j).uid === entry.uid) { found = j; break }
+          }
+          if (found >= 0) {
+            cameraListModel.move(found, i, 1)
+            cur = cameraListModel.get(i)
+          } else {
+            cameraListModel.insert(i, entry)
+            continue
+          }
+        }
+        if (cur.name !== entry.name) cameraListModel.setProperty(i, "name", entry.name)
+        if (cur.consoleName !== entry.consoleName) cameraListModel.setProperty(i, "consoleName", entry.consoleName)
+        if (cur.online !== entry.online) cameraListModel.setProperty(i, "online", entry.online)
+        if (cur.favorite !== entry.favorite) cameraListModel.setProperty(i, "favorite", entry.favorite)
+        if (cur.hidden !== entry.hidden) cameraListModel.setProperty(i, "hidden", entry.hidden)
+        if (cur.armed !== entry.armed) cameraListModel.setProperty(i, "armed", entry.armed)
+        if (cur.hiddenTile !== entry.hiddenTile) cameraListModel.setProperty(i, "hiddenTile", entry.hiddenTile)
+      } else {
+        cameraListModel.append(entry)
+      }
+    }
+  }
+
+  onCamerasChanged: syncCameraModel()
+  onConfiguredChanged: {
+    syncCameraModel()
+    ensureEventsRunning()
+  }
+  onArmedCountChanged: ensureEventsRunning()
 
   // ---- derived state -------------------------------------------------
 
@@ -314,7 +375,12 @@ Panel {
   property int selectedIndex: 0
 
   readonly property bool liveMode: liveCamera !== null
-  readonly property bool playing: player.playbackState === MediaPlayer.PlayingState
+  readonly property bool gridVisible: root.opened && !root.liveMode && !root.alertsView && !root.settingUp
+  readonly property var player: mediaLoader.item ? mediaLoader.item.player : null
+  readonly property int playerPositionSec: player ? Math.floor(player.position / 1000) : 0
+  readonly property int playerDurationSec: player ? Math.floor(player.duration / 1000) : 0
+  readonly property bool playing: player !== null
+                                  && player.playbackState === MediaPlayer.PlayingState
                                   && player.mediaStatus !== MediaPlayer.LoadingMedia
                                   && player.mediaStatus !== MediaPlayer.StalledMedia
 
@@ -339,8 +405,10 @@ Panel {
     root.liveError = ""
     root.liveCamera = camera
     for (var i = 0; i < cameras.length; i++) if (cameras[i].uid === camera.uid) root.selectedIndex = i
-    player.stop()
-    player.source = ""
+    if (root.player) {
+      root.player.stop()
+      root.player.source = ""
+    }
     if (!camera.online) {
       root.liveError = camera.name + " is offline"
       return
@@ -387,8 +455,10 @@ Panel {
   }
 
   function closeLive() {
-    player.stop()
-    player.source = ""
+    if (root.player) {
+      root.player.stop()
+      root.player.source = ""
+    }
     root.stopProcess(streamProcess)
     root.leaveRecordings()
     root.liveCamera = null
@@ -442,6 +512,7 @@ Panel {
   property bool enterPressed: false
   readonly property bool fetchingClip: clipProcess.running
   readonly property bool clipLoaded: recordingsView && playingClip !== null
+                                     && player !== null
                                      && player.mediaStatus !== MediaPlayer.NoMedia
                                      && player.mediaStatus !== MediaPlayer.LoadingMedia
                                      && player.mediaStatus !== MediaPlayer.InvalidMedia
@@ -481,8 +552,10 @@ Panel {
     if (!root.liveMode) root.muted = !root.soundDefault
     // Another camera's recordings: drop the old one's runs and sign-in form.
     root.leaveRecordings()
-    player.stop()
-    player.source = ""
+    if (root.player) {
+      root.player.stop()
+      root.player.source = ""
+    }
     root.stopProcess(streamProcess)
     root.alertsView = false
     root.liveError = ""
@@ -522,8 +595,10 @@ Panel {
     root.pendingClip = null
     root.clipError = ""
     root.loginError = ""
-    player.stop()
-    player.source = ""
+    if (root.player) {
+      root.player.stop()
+      root.player.source = ""
+    }
     keyCatcher.forceActiveFocus()
   }
 
@@ -545,8 +620,10 @@ Panel {
   }
 
   function playClip(start, end) {
-    player.stop()
-    player.source = ""
+    if (root.player) {
+      root.player.stop()
+      root.player.source = ""
+    }
     root.clipError = ""
     root.playingClip = null
     root.stopProcess(clipProcess)
@@ -562,14 +639,14 @@ Panel {
 
   // Space: pause and resume; at the end, play again from the start.
   function togglePause() {
-    if (!root.playingClip) return
-    if (player.playbackState === MediaPlayer.PlayingState) player.pause()
-    else player.play()
+    if (!root.playingClip || !root.player) return
+    if (root.player.playbackState === MediaPlayer.PlayingState) root.player.pause()
+    else root.player.play()
   }
 
   function seekBy(seconds) {
-    if (!root.clipLoaded || !player.seekable) return
-    player.setPosition(Math.max(0, Math.min(player.duration - 100, player.position + seconds * 1000)))
+    if (!root.clipLoaded || !root.player || !root.player.seekable) return
+    root.player.setPosition(Math.max(0, Math.min(root.player.duration - 100, root.player.position + seconds * 1000)))
   }
 
   function moveRecording(delta) {
@@ -690,8 +767,10 @@ Panel {
           root.clipError = "Unexpected answer from the helper"
           return
         }
-        player.source = "file://" + clip.path
-        player.play()
+        if (root.player) {
+          root.player.source = "file://" + clip.path
+          root.player.play()
+        }
       } catch (error) {
         root.clipError = "Unexpected answer from the helper"
       }
@@ -730,13 +809,19 @@ Panel {
   // ---- state and actions ---------------------------------------------
 
   function applyState(text) {
-    if (!text || text.trim() === "") return
-    try { root.state = JSON.parse(text) } catch (error) { }
+    if (!text || text.trim() === "" || text === root.lastStateText) return
+    try {
+      root.state = JSON.parse(text)
+      root.lastStateText = text
+    } catch (error) { }
   }
 
   function applyIndex(text) {
-    if (!text || text.trim() === "") return
-    try { root.snapIndex = JSON.parse(text) } catch (error) { }
+    if (!text || text.trim() === "" || text === root.lastIndexText) return
+    try {
+      root.snapIndex = JSON.parse(text)
+      root.lastIndexText = text
+    } catch (error) { }
   }
 
   function reloadState() {
@@ -822,7 +907,7 @@ Panel {
   // chosen there, the timeline as it is (never closing one that is open).
   function openTimelineHere() {
     var at = 0
-    if (root.playingClip) at = root.playingClip.start + player.position / 1000
+    if (root.playingClip) at = root.playingClip.start + (root.player ? root.player.position / 1000 : 0)
     else if (root.selectedRecording) at = root.selectedRecording.start - 3
     root.openTimeline(at, true)
   }
@@ -1029,7 +1114,7 @@ Panel {
     path: root.statePath
     limit: 2 * 1024 * 1024
     onLoaded: function(text) { root.applyState(text) }
-    onFailed: root.state = ({})
+    onFailed: { root.state = ({}); root.lastStateText = "" }
   }
 
   BoundedFile {
@@ -1064,44 +1149,77 @@ Panel {
   Timer {
     interval: 30000
     repeat: true
-    running: root.alerts.length > 0
+    running: root.opened && root.alerts.length > 0 && !root.liveMode
     onTriggered: root.nowSec = Date.now() / 1000
   }
 
   // The listener runs while any camera is armed, panel open or not. It exits
-  // by itself once nothing is armed, or if the shell goes away; this
-  // restarts it if it stops while cameras are still armed.
+  // by itself once nothing is armed, or if the shell goes away; on an
+  // unexpected exit, restart with exponential backoff instead of polling.
   Process {
     id: eventsProcess
+    property real startedAt: 0
     running: false
     command: [root.cli, "events", "--follow-parent"]
+    property real endedAt: 0
+    onStarted: {
+      startedAt = Date.now()
+      eventsRestartTimer.stop()
+    }
+    // Ended, or never started (the helper gone, as while the plugin's
+    // files are replaced: then there is no exited, only this). Either
+    // way it is tried again, sooner if it had run a good while.
+    onRunningChanged: if (!running) Qt.callLater(root.eventsEnded)
+  }
+
+  function eventsEnded() {
+    if (eventsProcess.running || eventsRestartTimer.running) return
+    var ranWell = eventsProcess.startedAt > eventsProcess.endedAt
+                  && Date.now() - eventsProcess.startedAt > 30000
+    eventsProcess.endedAt = Date.now()
+    if (ranWell) eventsRestartTimer.backoffMs = 5000
+    if (root.configured && root.armedCount > 0) {
+      eventsRestartTimer.interval = eventsRestartTimer.backoffMs
+      eventsRestartTimer.backoffMs = Math.min(60000, eventsRestartTimer.backoffMs * 2)
+      eventsRestartTimer.restart()
+    }
   }
 
   Timer {
-    interval: 5000
-    repeat: true
-    triggeredOnStart: true
-    running: root.configured && root.armedCount > 0
-    onTriggered: if (!eventsProcess.running) eventsProcess.running = true
+    id: eventsRestartTimer
+    property int backoffMs: 5000
+    repeat: false
+    onTriggered: root.ensureEventsRunning()
+  }
+
+  function ensureEventsRunning() {
+    if (root.configured && root.armedCount > 0) {
+      if (!eventsProcess.running) eventsProcess.running = true
+    } else {
+      eventsRestartTimer.stop()
+      eventsRestartTimer.backoffMs = 5000
+    }
   }
 
   // FileView cannot watch a file that does not exist yet, and index.json
   // only appears after the first snapshot round (first run, or after the
-  // runtime directory was cleared). Re-read it on the refresh interval while
-  // the grid is showing, so tiles never stay stuck on "Loading".
+  // runtime directory was cleared). Poll only until the first index arrives.
   Timer {
     interval: root.snapshotSeconds * 1000
     repeat: true
-    running: root.opened && !root.liveMode
+    running: root.gridVisible && Object.keys(root.snapIndex).length === 0
     onTriggered: indexFile.reload()
   }
 
-  Component.onCompleted: reloadState()
+  Component.onCompleted: {
+    reloadState()
+    syncCameraModel()
+    ensureEventsRunning()
+  }
 
   onOpenedChanged: {
     if (opened) {
-      root.reloadState()
-      indexFile.reload()
+      if (Object.keys(root.snapIndex).length === 0) indexFile.reload()
       root.nowSec = Date.now() / 1000
       // Opening the panel is seeing the alert: select the camera, and
       // acknowledge so the bar stops flashing.
@@ -1121,6 +1239,9 @@ Panel {
         root.selectedIndex = 0
         if (root.openFavoriteLive && cameras[0].online) root.openLive(cameras[0])
       }
+      // When landing on a configured grid, watchProcess starts immediately and
+      // polls cameras on its first tick; avoid duplicating that poll.
+      if (!(root.configured && root.gridVisible)) root.reloadState()
     } else {
       root.closeLive()
       root.showHidden = false
@@ -1133,6 +1254,9 @@ Panel {
   Process {
     id: pollProcess
     running: false
+    // The state comes back by way of the file, read with its size limit
+    // (stateFile); what a command prints is not collected here, where it
+    // would be held whole in the shell's process.
     command: [root.cli, "poll"]
     onExited: stateFile.reload()
   }
@@ -1174,10 +1298,10 @@ Panel {
   }
 
   // Snapshot loop, alive only while the panel is open on the grid. In live
-  // view the stream replaces it, so the console is not serving both.
+  // view, alerts, or setup it pauses so the console is not serving unused frames.
   Process {
     id: watchProcess
-    running: root.opened && root.configured && !root.liveMode
+    running: root.gridVisible && root.configured
     command: [root.cli, "watch", "--interval", String(root.snapshotSeconds)]
   }
 
@@ -1207,31 +1331,43 @@ Panel {
         root.liveError = "could not open the stream"
         return
       }
-      player.source = url
-      player.play()
+      if (root.player) {
+        root.player.source = url
+        root.player.play()
+      }
     }
   }
 
-  // Qt keeps the output that was the default when the shell started, so a
-  // headset connected later never heard a thing; follow the default instead.
-  MediaDevices { id: mediaDevices }
+  // Lazy-load PipeWire/PulseAudio device monitoring and FFmpeg MediaPlayer only
+  // while live view or recordings are actually open inside the bar process.
+  Loader {
+    id: mediaLoader
+    active: root.opened && root.liveMode
+    sourceComponent: Item {
+      property alias player: innerPlayer
 
-  MediaPlayer {
-    id: player
-    videoOutput: videoOutput
-    audioOutput: AudioOutput {
-      device: mediaDevices.defaultAudioOutput
-      muted: root.muted
-    }
-    // Low-latency mode suits live network streams; for a local file (the
-    // demo) it drops every frame, so only RTSP gets it.
-    playbackOptions.playbackIntent: String(source).indexOf("rtsp") === 0
-                                    ? PlaybackOptions.PlaybackIntent.LowLatencyStreaming
-                                    : PlaybackOptions.PlaybackIntent.Playback
-    playbackOptions.networkTimeoutMs: 8000
-    onErrorOccurred: function(error, errorString) {
-      if (root.recordingsView) root.clipError = errorString || "playback failed"
-      else if (root.liveMode) root.liveError = errorString || "playback failed"
+      // Qt keeps the output that was the default when the shell started, so a
+      // headset connected later never heard a thing; follow the default instead.
+      MediaDevices { id: mediaDevices }
+
+      MediaPlayer {
+        id: innerPlayer
+        videoOutput: videoOutput
+        audioOutput: AudioOutput {
+          device: mediaDevices.defaultAudioOutput
+          muted: root.muted
+        }
+        // Low-latency mode suits live network streams; for a local file (the
+        // demo) it drops every frame, so only RTSP gets it.
+        playbackOptions.playbackIntent: String(source).indexOf("rtsp") === 0
+                                        ? PlaybackOptions.PlaybackIntent.LowLatencyStreaming
+                                        : PlaybackOptions.PlaybackIntent.Playback
+        playbackOptions.networkTimeoutMs: 8000
+        onErrorOccurred: function(error, errorString) {
+          if (root.recordingsView) root.clipError = errorString || "playback failed"
+          else if (root.liveMode) root.liveError = errorString || "playback failed"
+        }
+      }
     }
   }
 
@@ -1302,19 +1438,26 @@ Panel {
     property bool active: true
     // Twice the tile's width, for a sharp picture on a dense screen.
     readonly property int box: Math.max(160, Math.min(960, Math.ceil(width * 2 / 160) * 160))
-    clip: true
 
-    onUrlChanged: {
-      if (url === "" || !active) return
+    function loadBack() {
+      if (!active || width <= 0) return
+      if (url === "") {
+        imageA.source = ""
+        imageB.source = ""
+        return
+      }
       var back = front === 0 ? imageB : imageA
       back.source = url
     }
+
+    onUrlChanged: loadBack()
+    onWidthChanged: if (active && width > 0 && url !== "" && imageA.source == "" && imageB.source == "") loadBack()
     onActiveChanged: {
       if (!active) {
         imageA.source = ""
         imageB.source = ""
-      } else if (url !== "") {
-        (front === 0 ? imageA : imageB).source = url
+      } else {
+        loadBack()
       }
     }
 
@@ -1325,7 +1468,10 @@ Panel {
       box: snap.box
       cache: false
       visible: snap.front === 0
-      onStatusChanged: if (status === Image.Ready && snap.front !== 0) snap.front = 0
+      onStatusChanged: if (status === Image.Ready && snap.front !== 0) {
+        snap.front = 0
+        imageB.source = ""
+      }
     }
 
     Picture {
@@ -1335,7 +1481,10 @@ Panel {
       box: snap.box
       cache: false
       visible: snap.front === 1
-      onStatusChanged: if (status === Image.Ready && snap.front !== 1) snap.front = 1
+      onStatusChanged: if (status === Image.Ready && snap.front !== 1) {
+        snap.front = 1
+        imageA.source = ""
+      }
     }
   }
 
@@ -1362,7 +1511,7 @@ Panel {
       headerRow.implicitHeight + Commons.Style.space(10)
         + (root.liveMode ? liveView.implicitHeight
            : root.settingUp ? setupCard.implicitHeight
-           : root.alertsView ? alertsColumn.implicitHeight : content.implicitHeight),
+           : root.alertsView ? alertsList.implicitHeight : content.implicitHeight),
       Commons.Style.space(1000))
 
     PanelKeyCatcher {
@@ -1393,9 +1542,11 @@ Panel {
           var selected = root.selectedRecording
           var current = root.playingClip && selected && root.playingClip.eventStart === selected.start
           if ((enter || !root.playingClip) && !current) root.playRecording(root.recordingIndex)
-          else if (current && (enter || player.mediaStatus === MediaPlayer.EndOfMedia)) {
-            player.setPosition(0)
-            player.play()
+          else if (current && (enter || (root.player && root.player.mediaStatus === MediaPlayer.EndOfMedia))) {
+            if (root.player) {
+              root.player.setPosition(0)
+              root.player.play()
+            }
           }
           else root.togglePause()
           return
@@ -1578,6 +1729,7 @@ Panel {
             Snapshot {
               anchors.fill: parent
               visible: root.recordingsView ? !root.clipLoaded : !root.playing
+              active: root.opened && root.liveMode && visible
               opacity: 0.6
               url: !root.liveMode ? ""
                    : root.recordingsView ? (root.selectedRecording && root.selectedRecording.thumb
@@ -1603,7 +1755,7 @@ Panel {
               text: failure !== "" ? failure
                     : !root.recordingsView ? "Connecting…"
                     : root.fetchingClip ? "Fetching the recording from Protect…"
-                    : player.mediaStatus === MediaPlayer.EndOfMedia ? "End of the recording · Space plays it again"
+                    : (root.player && root.player.mediaStatus === MediaPlayer.EndOfMedia) ? "End of the recording · Space plays it again"
                     : root.recordingsNeedLogin ? "Sign in below to watch recordings"
                     : !root.recordingsLoaded ? "Loading detections…"
                     : root.recordings.length === 0 ? "No detections in the last 24 hours"
@@ -1628,9 +1780,9 @@ Panel {
                 id: recLabel
                 anchors.centerIn: parent
                 textFormat: Text.PlainText
-                text: (player.playbackState === MediaPlayer.PlayingState ? "▶ " : "❚❚ ")
+                text: (root.player && root.player.playbackState === MediaPlayer.PlayingState ? "▶ " : "❚❚ ")
                       + "REC  " + (root.playingClip
-                                   ? root.eventWhen(root.playingClip.start + player.position / 1000) : "")
+                                   ? root.eventWhen(root.playingClip.start + root.playerPositionSec) : "")
                 color: "white"
                 font.family: root.fontFamily
                 font.pixelSize: Commons.Style.font.caption
@@ -1679,7 +1831,7 @@ Panel {
               id: clipTime
               anchors.verticalCenter: parent.verticalCenter
               textFormat: Text.PlainText
-              text: root.clock(player.position) + " / " + root.clock(player.duration)
+              text: root.clock(root.playerPositionSec * 1000) + " / " + root.clock(root.playerDurationSec * 1000)
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Commons.Style.font.caption
@@ -1697,7 +1849,8 @@ Panel {
                 color: Commons.Util.alpha(root.foreground, 0.15)
 
                 Rectangle {
-                  width: player.duration > 0 ? parent.width * Math.min(1, player.position / player.duration) : 0
+                  width: root.player && root.player.duration > 0
+                         ? parent.width * Math.min(1, root.player.position / root.player.duration) : 0
                   height: parent.height
                   radius: parent.radius
                   color: Commons.Color.accent
@@ -1708,8 +1861,8 @@ Panel {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
                 function seekTo(x) {
-                  if (player.duration > 0 && player.seekable)
-                    player.setPosition(Math.max(0, Math.min(1, x / width)) * player.duration)
+                  if (root.player && root.player.duration > 0 && root.player.seekable)
+                    root.player.setPosition(Math.max(0, Math.min(1, x / width)) * root.player.duration)
                 }
                 onPressed: function(mouse) { seekTo(mouse.x) }
                 onPositionChanged: function(mouse) { if (pressed) seekTo(mouse.x) }
@@ -1774,6 +1927,7 @@ Panel {
                     anchors.fill: parent
                     source: recordingRow.modelData.thumb ? "file://" + recordingRow.modelData.thumb : ""
                     box: 192
+                    cache: false
                   }
                 }
 
@@ -2060,21 +2214,27 @@ Panel {
         }
 
         // ---- alert log ----
-        Flickable {
-          id: alertsScroll
+        ListView {
+          id: alertsList
           visible: root.alertsView && !root.liveMode
           width: parent.width
           height: parent.height - headerRow.height - panelBody.spacing
-          contentHeight: alertsColumn.implicitHeight
+          readonly property real rowPitch: Commons.Style.space(64) + spacing
+          readonly property real headerHeight: headerItem ? headerItem.implicitHeight : 0
+          readonly property real footerHeight: footerItem && footerItem.visible ? footerItem.implicitHeight : 0
+          implicitHeight: Math.max(
+            headerHeight + root.logAlerts.length * rowPitch + footerHeight,
+            Commons.Style.space(48))
+          spacing: Commons.Style.space(4)
           clip: true
           boundsBehavior: Flickable.StopAtBounds
           interactive: contentHeight > height
+          model: root.alertsView && !root.liveMode ? root.logAlerts : []
 
           ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-          Column {
-            id: alertsColumn
-            width: alertsScroll.width
+          header: Column {
+            width: alertsList.width
             spacing: Commons.Style.space(4)
 
             Text {
@@ -2102,98 +2262,96 @@ Panel {
               topPadding: Commons.Style.space(8)
               bottomPadding: Commons.Style.space(8)
             }
+          }
 
-            Repeater {
-              model: root.alertsView ? root.logAlerts : []
+          delegate: Rectangle {
+            id: alertRow
+            required property var modelData
+            readonly property bool isNew: root.after(modelData, root.seenBeforeSeq, root.seenBefore)
+            width: alertsList.width
+            height: Commons.Style.space(64)
+            radius: Commons.Style.cornerRadius
+            color: alertMouse.containsMouse ? root.surface : "transparent"
+
+            Row {
+              anchors.fill: parent
+              anchors.margins: Commons.Style.space(5)
+              spacing: Commons.Style.space(10)
 
               Rectangle {
-                id: alertRow
-                required property var modelData
-                readonly property bool isNew: root.after(modelData, root.seenBeforeSeq, root.seenBefore)
-                width: alertsColumn.width
-                height: Commons.Style.space(64)
+                width: Commons.Style.space(96)
+                height: Commons.Style.space(54)
                 radius: Commons.Style.cornerRadius
-                color: alertMouse.containsMouse ? root.surface : "transparent"
+                color: root.surface
+                clip: true
 
-                Row {
+                Picture {
                   anchors.fill: parent
-                  anchors.margins: Commons.Style.space(5)
-                  spacing: Commons.Style.space(10)
+                  // Only a plain "<id>.jpg" inside the alert folder, as the helper writes.
+                  source: /^[A-Za-z0-9_-]{1,64}\.jpg$/.test(alertRow.modelData.image || "")
+                          ? "file://" + root.runtimeDir + "/alerts/" + alertRow.modelData.image : ""
+                  box: 192
+                  cache: false
+                }
+              }
 
-                  Rectangle {
-                    width: Commons.Style.space(96)
-                    height: Commons.Style.space(54)
-                    radius: Commons.Style.cornerRadius
-                    color: root.surface
-                    clip: true
+              Column {
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width - Commons.Style.space(96) - parent.spacing
+                spacing: Commons.Style.space(2)
 
-                    Picture {
-                      anchors.fill: parent
-                      // Only a plain "<id>.jpg" inside the alert folder, as the helper writes.
-                      source: /^[A-Za-z0-9_-]{1,64}\.jpg$/.test(alertRow.modelData.image || "")
-                              ? "file://" + root.runtimeDir + "/alerts/" + alertRow.modelData.image : ""
-                      box: 192
-                    }
-                  }
-
-                  Column {
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: parent.width - Commons.Style.space(96) - parent.spacing
-                    spacing: Commons.Style.space(2)
-
-                    Text {
-                      width: parent.width
-                      textFormat: Text.PlainText
-                      text: (alertRow.isNew ? "● " : "") + root.alertLabel(alertRow.modelData.kind)
-                            + "  ·  " + alertRow.modelData.camera
-                      color: alertRow.isNew ? root.urgent : root.foreground
-                      font.family: root.fontFamily
-                      font.pixelSize: Commons.Style.font.body
-                      font.bold: true
-                      elide: Text.ElideRight
-                    }
-
-                    Text {
-                      width: parent.width
-                      textFormat: Text.PlainText
-                      text: {
-                        var a = alertRow.modelData
-                        var parts = [Qt.formatTime(new Date(a.start * 1000), "HH:mm:ss") + " (" + root.ago(a.start) + ")"]
-                        parts.push(a.end ? Math.max(1, Math.round(a.end - a.start)) + " s" : "ongoing")
-                        if (root.multiConsole) parts.push(a.consoleName)
-                        return parts.join("  ·  ")
-                      }
-                      color: root.dim
-                      font.family: root.fontFamily
-                      font.pixelSize: Commons.Style.font.caption
-                      elide: Text.ElideRight
-                    }
-                  }
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: (alertRow.isNew ? "● " : "") + root.alertLabel(alertRow.modelData.kind)
+                        + "  ·  " + alertRow.modelData.camera
+                  color: alertRow.isNew ? root.urgent : root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Commons.Style.font.body
+                  font.bold: true
+                  elide: Text.ElideRight
                 }
 
-                MouseArea {
-                  id: alertMouse
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.openAlert(alertRow.modelData)
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: {
+                    var a = alertRow.modelData
+                    var parts = [Qt.formatTime(new Date(a.start * 1000), "HH:mm:ss") + " (" + root.ago(a.start) + ")"]
+                    parts.push(a.end ? Math.max(1, Math.round(a.end - a.start)) + " s" : "ongoing")
+                    if (root.multiConsole) parts.push(a.consoleName)
+                    return parts.join("  ·  ")
+                  }
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Commons.Style.font.caption
+                  elide: Text.ElideRight
                 }
               }
             }
 
-            Text {
-              visible: root.logAlerts.length > 0
-              width: parent.width
-              textFormat: Text.PlainText
-              horizontalAlignment: Text.AlignHCenter
-              text: (root.consoles.some(function(c) { return c.recordings === true })
-                     ? "Click an alert to watch its recording" : "Click an alert to watch that camera live")
-                    + "  ·  last 24 hours  ·  Esc back"
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Commons.Style.font.caption
-              topPadding: Commons.Style.space(6)
+            MouseArea {
+              id: alertMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.openAlert(alertRow.modelData)
             }
+          }
+
+          footer: Text {
+            visible: root.logAlerts.length > 0
+            width: alertsList.width
+            height: visible ? implicitHeight : 0
+            textFormat: Text.PlainText
+            horizontalAlignment: Text.AlignHCenter
+            text: (root.consoles.some(function(c) { return c.recordings === true })
+                   ? "Click an alert to watch its recording" : "Click an alert to watch that camera live")
+                  + "  ·  last 24 hours  ·  Esc back"
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Commons.Style.font.caption
+            topPadding: Commons.Style.space(6)
           }
         }
 
@@ -2340,12 +2498,20 @@ Panel {
               readonly property real tileWidth: (width - spacing * (columns - 1)) / columns
 
               Repeater {
-                model: root.configured ? root.cameras : []
+                model: cameraListModel
 
                 Rectangle {
                   id: tile
-                  required property var modelData
                   required property int index
+                  required property string uid
+                  required property string name
+                  required property string consoleName
+                  required property bool online
+                  required property bool favorite
+                  required property bool hidden
+                  required property bool armed
+                  required property bool hiddenTile
+                  readonly property var cameraObj: root.cameraByUid[uid] || null
                   readonly property bool selected: index === root.selectedIndex
 
                   width: grid.tileWidth
@@ -2353,27 +2519,20 @@ Panel {
                   radius: Commons.Style.cornerRadius
                   color: root.surface
                   clip: true
-                  readonly property var alert: root.recentAlert(modelData.uid)
-                  readonly property bool armed: modelData.alerts && modelData.alerts.length > 0
-                  border.width: alert || selected || tileMouse.containsMouse ? Math.max(1, Commons.Style.space(2)) : 0
-                  border.color: alert ? root.urgent : Commons.Color.accent
+                  readonly property var alert: root.recentAlert(uid)
 
-                  readonly property bool hiddenTile: root.isHidden(modelData)
-                  // On screen, or within half a panel of it. The sum only
-                  // names what moves a tile, so that this is worked out
-                  // again when any of it changes.
+                  // On screen, or within half a panel of it, computed directly
+                  // without scene-graph mapToItem traversal.
                   readonly property bool inView: {
-                    var moved = bodyScroll.contentY + bodyScroll.height + bodyScroll.contentHeight + y + height
-                    var top = tile.mapToItem(bodyScroll, 0, 0).y + moved * 0
+                    var top = grid.y + y - bodyScroll.contentY
                     return top + height > -bodyScroll.height / 2 && top < bodyScroll.height * 1.5
                   }
 
                   Snapshot {
                     anchors.fill: parent
-                    anchors.margins: tile.border.width
-                    active: tile.inView
-                    url: root.snapshotUrl(tile.modelData.uid)
-                    opacity: (tile.modelData.online ? 1 : 0.3) * (tile.hiddenTile ? 0.4 : 1)
+                    active: root.gridVisible && tile.inView
+                    url: root.snapshotUrl(tile.uid)
+                    opacity: (tile.online ? 1 : 0.3) * (tile.hiddenTile ? 0.4 : 1)
                   }
 
                   Rectangle {
@@ -2390,7 +2549,7 @@ Panel {
                       id: hiddenLabel
                       anchors.centerIn: parent
                       textFormat: Text.PlainText
-                      text: tile.modelData.hidden ? "HIDDEN" : "HIDDEN · OFFLINE"
+                      text: tile.hidden ? "HIDDEN" : "HIDDEN · OFFLINE"
                       color: "white"
                       font.family: root.fontFamily
                       font.pixelSize: Commons.Style.font.caption
@@ -2400,10 +2559,10 @@ Panel {
 
                   Text {
                     anchors.centerIn: parent
-                    visible: !tile.modelData.online || !root.snapIndex[tile.modelData.uid]
+                    visible: !tile.online || !root.snapIndex[tile.uid]
                     textFormat: Text.PlainText
-                    text: tile.modelData.online ? "Loading…" : "Offline"
-                    color: tile.modelData.online ? root.dim : root.urgent
+                    text: tile.online ? "Loading…" : "Offline"
+                    color: tile.online ? root.dim : root.urgent
                     font.family: root.fontFamily
                     font.pixelSize: Commons.Style.font.bodySmall
                   }
@@ -2422,9 +2581,9 @@ Panel {
                     anchors.margins: Commons.Style.space(8)
                     textFormat: Text.PlainText
                     text: (tile.index < 9 ? (tile.index + 1) + "  " : "")
-                        + (tile.modelData.favorite ? "★ " : "") + (tile.armed ? "\uf0f3 " : "")
-                        + tile.modelData.name
-                        + (root.multiConsole ? "  ·  " + tile.modelData.consoleName : "")
+                        + (tile.favorite ? "★ " : "") + (tile.armed ? "\uf0f3 " : "")
+                        + tile.name
+                        + (root.multiConsole ? "  ·  " + tile.consoleName : "")
                     color: "white"
                     font.family: root.fontFamily
                     font.pixelSize: Commons.Style.font.bodySmall
@@ -2438,7 +2597,17 @@ Panel {
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onEntered: root.selectedIndex = tile.index
-                    onClicked: root.openLive(tile.modelData)
+                    onClicked: if (tile.cameraObj) root.openLive(tile.cameraObj)
+                  }
+
+                  // Selection/hover/alert border as an overlay so changing it
+                  // never resizes the Snapshot underneath or triggers re-decode.
+                  Rectangle {
+                    anchors.fill: parent
+                    radius: parent.radius
+                    color: "transparent"
+                    border.width: tile.alert || tile.selected || tileMouse.containsMouse ? Math.max(1, Commons.Style.space(2)) : 0
+                    border.color: tile.alert ? root.urgent : Commons.Color.accent
                   }
 
                   // What was seen, and when, while the camera's alert is recent.
@@ -2469,16 +2638,16 @@ Panel {
                     anchors.right: starButton.left
                     anchors.bottom: parent.bottom
                     anchors.margins: Commons.Style.space(4)
-                    visible: tile.modelData.online || tile.armed
+                    visible: tile.online || tile.armed
                     property bool pointerInside: false
                     opacity: tileMouse.containsMouse || pointerInside ? 1 : 0
                     onHovered: function(isHovered) { pointerInside = isHovered }
                     iconText: tile.armed ? "\uf0f3" : "\uf1f6"
-                    tooltipText: tile.armed ? "Stop alerts for " + tile.modelData.name
-                                 : "Alert on a person, vehicle or doorbell at " + tile.modelData.name
+                    tooltipText: tile.armed ? "Stop alerts for " + tile.name
+                                 : "Alert on a person, vehicle or doorbell at " + tile.name
                     foreground: "white"
                     fontFamily: root.fontFamily
-                    onClicked: root.setArmed(tile.modelData, !tile.armed)
+                    onClicked: if (tile.cameraObj) root.setArmed(tile.cameraObj, !tile.armed)
                   }
 
                   PanelActionButton {
@@ -2490,12 +2659,12 @@ Panel {
                     property bool pointerInside: false
                     opacity: tileMouse.containsMouse || pointerInside ? 1 : 0
                     onHovered: function(isHovered) { pointerInside = isHovered }
-                    iconText: tile.modelData.favorite ? "\uf005" : "\uf006"
-                    tooltipText: tile.modelData.favorite ? "Unset favourite"
-                                 : "Open the panel on " + tile.modelData.name
+                    iconText: tile.favorite ? "\uf005" : "\uf006"
+                    tooltipText: tile.favorite ? "Unset favourite"
+                                 : "Open the panel on " + tile.name
                     foreground: "white"
                     fontFamily: root.fontFamily
-                    onClicked: root.setFavorite(tile.modelData, !tile.modelData.favorite)
+                    onClicked: if (tile.cameraObj) root.setFavorite(tile.cameraObj, !tile.favorite)
                   }
 
                   PanelActionButton {
@@ -2505,15 +2674,15 @@ Panel {
                     anchors.margins: Commons.Style.space(4)
                     // Cameras hidden only for being offline come back via
                     // "Show offline", not one by one.
-                    visible: !tile.hiddenTile || tile.modelData.hidden
+                    visible: !tile.hiddenTile || tile.hidden
                     property bool pointerInside: false
                     opacity: tileMouse.containsMouse || pointerInside ? 1 : 0
                     onHovered: function(isHovered) { pointerInside = isHovered }
-                    iconText: tile.modelData.hidden ? "\uf06e" : "\uf070"
-                    tooltipText: (tile.modelData.hidden ? "Show " : "Hide ") + tile.modelData.name
+                    iconText: tile.hidden ? "\uf06e" : "\uf070"
+                    tooltipText: (tile.hidden ? "Show " : "Hide ") + tile.name
                     foreground: "white"
                     fontFamily: root.fontFamily
-                    onClicked: root.hideCamera(tile.modelData, !tile.modelData.hidden)
+                    onClicked: if (tile.cameraObj) root.hideCamera(tile.cameraObj, !tile.hidden)
                   }
 
                   PanelActionButton {
@@ -2521,15 +2690,15 @@ Panel {
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
                     anchors.margins: Commons.Style.space(4)
-                    visible: tile.modelData.online
+                    visible: tile.online
                     property bool pointerInside: false
                     opacity: tileMouse.containsMouse || pointerInside ? 1 : 0
                     onHovered: function(isHovered) { pointerInside = isHovered }
                     iconText: ""
-                    tooltipText: "Open " + tile.modelData.name + " in a window"
+                    tooltipText: "Open " + tile.name + " in a window"
                     foreground: "white"
                     fontFamily: root.fontFamily
-                    onClicked: root.popOut(tile.modelData)
+                    onClicked: if (tile.cameraObj) root.popOut(tile.cameraObj)
                   }
                 }
               }
