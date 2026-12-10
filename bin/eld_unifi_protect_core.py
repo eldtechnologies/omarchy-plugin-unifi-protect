@@ -388,10 +388,18 @@ def keyring_clear(console_id):
         raise KeyringUnavailable("the keyring kept the API key (is it locked?)")
 
 
-def resolve_keys(config):
-    """Fill in apiKey for keyring consoles; record why when it cannot."""
+def resolve_keys(config, only=None):
+    """Fill in apiKey for keyring consoles; record why when it cannot.
+
+    only: the ids of the consoles wanted; the others' keys are not looked
+    up (each lookup may wait up to ten seconds on a locked keyring).
+    """
     for console in config["consoles"]:
         if console.get("keyStore") != "keyring":
+            continue
+        if only is not None and console["id"] not in only:
+            console["apiKey"] = ""
+            console["keyError"] = "not looked up"
             continue
         try:
             console["apiKey"] = keyring_lookup(console["id"])
@@ -418,7 +426,7 @@ def store_key(config, console, key):
         return "file"
 
 
-def load_config(keys=True, demo=True, api_keys=True):
+def load_config(keys=True, demo=True, api_keys=True, only=None):
     """Return {"consoles": [...], "timeoutSec": n}, or None when unconfigured.
 
     keys=False leaves every secret out (the relay needs only hosts and pins).
@@ -459,7 +467,7 @@ def load_config(keys=True, demo=True, api_keys=True):
                 console.pop(field, None)
         return config
     if api_keys:
-        resolve_keys(config)
+        resolve_keys(config, only)
     else:
         for console in config["consoles"]:
             console.pop("apiKey", None)
@@ -482,8 +490,8 @@ def save_config(config):
     write_json(CONFIG_PATH, stored)
 
 
-def require_config(keys=True, api_keys=True):
-    config = load_config(keys=keys, api_keys=api_keys)
+def require_config(keys=True, api_keys=True, only=None):
+    config = load_config(keys=keys, api_keys=api_keys, only=only)
     if config is None:
         raise ProtectError("not set up yet: run `eld-unifi-protect setup`")
     return config
@@ -983,7 +991,7 @@ def cmd_enabled_streams(args):
 
 def forget_alerts(console_id):
     """Drop a console's alerts and their pictures; the listener, if running,
-    does the same on its next save (within a minute)."""
+    does the same once it sees the config change (within seconds)."""
     with open(EVENTS_LOCK, "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1684,8 +1692,9 @@ def is_complete_jpeg(data):
 
     Some cameras pad the file after the end marker, so trailing zero bytes
     are allowed: up to JPEG_MAX_PADDING of them, looked at at C speed (a
-    body of nothing but padding, as long as a response may be, costs no
-    more to refuse than a picture to accept).
+    body of nothing but zero padding is refused at once). jpeg_size_ok then
+    walks the markers in Python; its time is bounded by what each caller
+    lets in (a picture at most 4 MiB, a still 1 MiB, a thumbnail 256 KiB).
     """
     if not data or len(data) < 4 or data[0] != 0xFF or data[1] != 0xD8:
         return False
@@ -7026,28 +7035,38 @@ def cmd_stream(args):
 
 
 # The wall kills a `streams` run it has waited 30 s for (streamBatchWait in
-# wall/shell.qml); the run ends itself before that, with what it has.
-STREAMS_SECONDS = 25
-STREAMS_START = 15          # no camera's lookup is begun later than this
+# wall/shell.qml), and asks one console per run. The run ends itself before
+# that, with what it has: its key looked up first (secret-tool's own limit
+# is 10 s, and it ends its child), then STREAMS_SECONDS for the rest.
+STREAMS_SECONDS = 15
+STREAMS_START = 10          # no camera's lookup is begun later than this
 
 
 def cmd_streams(args):
     """Stream addresses for several cameras, one JSON line per camera as each is found.
 
-    {"uid": ..., "url": ..., "vouched": bool} for each camera asked about
-    that could be looked up ("url" is "" when it could not). Lines come as
-    each console answers, so a slow console holds back only its own
-    cameras, and the run ends after STREAMS_SECONDS whatever is left.
+    {"uid": ..., "url": ..., "vouched": bool, "checkedAt": seconds} for
+    each camera asked about that could be looked up ("url" is "" when it
+    could not). Lines come as each console answers, so a slow console holds
+    back only its own cameras, and the run ends STREAMS_SECONDS after its
+    keys were looked up, whatever is left. Only the keys of the consoles
+    asked about are looked up.
 
     "vouched" is this helper's word that the relay behind the address is
     running: looked at as the last thing before the line is printed, and
-    the address must be on that very relay. The window connects to a
-    vouched address straight away for a while; one not vouched it asks
-    about again.
+    the address must be on that very relay. "checkedAt" is when it looked
+    (this helper's clock). The window connects to a vouched address
+    straight away for a while from then; one not vouched it asks about
+    again.
     """
     wanted = []
     clients = {}
     lines = queue.Queue()
+    asked = {str(uid).partition("_")[0] for uid in args.cameras}
+    # Before the time limit below: a lookup that times out ends its own
+    # secret-tool, which a limit cutting it short would leave behind.
+    config = require_config(only=asked)
+    by_id = {c["id"]: c for c in config["consoles"]}
 
     def out_of_time(*_):
         try:
@@ -7057,10 +7076,8 @@ def cmd_streams(args):
         os._exit(0)     # without waiting for lookups still under way
     # Ends on time even while a lookup holds the main thread (a lock).
     previous = signal.signal(signal.SIGALRM, out_of_time)
-    signal.setitimer(signal.ITIMER_REAL, STREAMS_SECONDS)   # the keyring's answer included
+    signal.setitimer(signal.ITIMER_REAL, STREAMS_SECONDS)
     try:
-        config = require_config()
-        by_id = {c["id"]: c for c in config["consoles"]}
         _streams(args, config, by_id, wanted, clients, lines)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -7110,19 +7127,21 @@ def _streams(args, config, by_id, wanted, clients, lines):
         item, url = got
         answered.add(item["uid"])
         url = url if isinstance(url, str) else ""
-        vouched = False
+        vouched, checked = False, 0
         if url.startswith("rtsp://"):
             try:
                 with RELAY_START_LOCK, relay_guard():
                     relay = _ensure_relay()     # renews its lease
+                checked = time.time()
                 vouched = url.startswith(f"rtsp://127.0.0.1:{relay['port']}/{relay['token']}/")
             except (ProtectError, OSError, KeyError):
                 vouched = False
-        print(json.dumps({"uid": item["uid"], "url": url, "vouched": vouched}), flush=True)
+        print(json.dumps({"uid": item["uid"], "url": url, "vouched": vouched,
+                          "checkedAt": checked if vouched else 0}), flush=True)
     # Cameras each_console never began (their console's time was up).
     for item in wanted:
         if item["uid"] not in answered:
-            print(json.dumps({"uid": item["uid"], "url": "", "vouched": False}), flush=True)
+            print(json.dumps({"uid": item["uid"], "url": "", "vouched": False, "checkedAt": 0}), flush=True)
 
 
 def mpv_command(player, sound=True):

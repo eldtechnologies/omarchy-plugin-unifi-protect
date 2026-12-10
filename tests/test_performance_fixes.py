@@ -329,6 +329,56 @@ class CmdStreamsTests(unittest.TestCase):
         _, lines = self.run_streams(["c1_old", "c1_new"], url, lambda: {"port": 55500, "token": "tok"})
         vouched = {line["uid"]: line["vouched"] for _, line in lines}
         self.assertEqual(vouched, {"c1_old": False, "c1_new": True})
+        # When the helper looked, by its own clock; never for one not vouched.
+        checked = {line["uid"]: line["checkedAt"] for _, line in lines}
+        self.assertEqual(checked["c1_old"], 0)
+        self.assertLessEqual(abs(checked["c1_new"] - time.time()), 5)
+
+    def test_streams_look_up_only_the_keys_of_the_consoles_asked_about(self):
+        config = {"consoles": [
+            {"id": "c1", "name": "C1", "host": "127.0.0.1", "keyStore": "keyring", "certSha256": "a" * 64},
+            {"id": "c2", "name": "C2", "host": "127.0.0.2", "keyStore": "keyring", "certSha256": "b" * 64},
+        ]}
+        looked = []
+
+        def lookup(console_id):
+            looked.append(console_id)
+            return "key"
+        with mock.patch.object(h, "keyring_lookup", lookup):
+            h.resolve_keys(config, only={"c2"})
+        self.assertEqual(looked, ["c2"])
+        self.assertEqual(config["consoles"][1]["apiKey"], "key")
+
+    def test_streams_end_themselves_on_time(self):
+        # A lookup that never answers: the run still ends, with the lines
+        # it has, inside its own time limit (the wall kills at 30 s).
+        script = f"""
+import json, sys, threading, time
+from unittest import mock
+sys.path.insert(0, {str(ROOT / "tests")!r})
+from helpers import helper as h
+config = {{"consoles": [{{"id": "c1", "name": "C1", "host": "127.0.0.1", "apiKey": "k", "certSha256": "a" * 64}}]}}
+class P:
+    def __init__(self, *a): pass
+    def stream_url(self, camera_id, quality):
+        if camera_id == "hang":
+            threading.Event().wait()
+        return "rtsp://127.0.0.1:55400/tok/c1/" + camera_id
+    def close(self): pass
+args = type("A", (), {{"cameras": ["c1_fast", "c1_hang"], "quality": "low"}})()
+with mock.patch.object(h, "require_config", return_value=config), mock.patch.object(h, "Protect", P), \
+     mock.patch.object(h, "_ensure_relay", return_value={{"port": 55400, "token": "tok"}}), \
+     mock.patch.object(h, "relay_guard", return_value=mock.MagicMock()), \
+     mock.patch.object(h, "STREAMS_SECONDS", 1):
+    h.cmd_streams(args)
+print("not reached")
+"""
+        started = time.monotonic()
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=20)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(proc.returncode, 0)
+        self.assertNotIn("not reached", proc.stdout)
+        self.assertEqual([json.loads(line)["uid"] for line in proc.stdout.splitlines()], ["c1_fast"])
 
     def test_streams_vouch_for_nothing_when_the_relay_cannot_be_confirmed(self):
         def gone():
@@ -564,3 +614,39 @@ class TimelineConfigTests(unittest.TestCase):
             first.join(5)
             second.join(5)
         self.assertEqual([c["id"] for c in server.config["consoles"]], ["newer"])
+
+
+class AlertListenerConfigTests(unittest.TestCase):
+    def test_a_config_change_makes_the_listener_save(self):
+        # The save is what prunes a removed console's alerts.
+        listener = h.AlertListener.__new__(h.AlertListener)
+        listener.prefs_stamp, listener.config, listener.dirty = None, None, False
+        with mock.patch.object(h, "load_config", return_value={"consoles": []}), \
+             mock.patch.object(h, "load_prefs", return_value={"notify": True}), \
+             mock.patch.object(h, "armed_cameras", return_value={}):
+            listener.refresh()
+        self.assertTrue(listener.dirty)
+
+
+class WatchLiveTests(unittest.TestCase):
+    def test_a_shell_that_never_answers_is_not_waited_on(self):
+        listener = h.AlertListener.__new__(h.AlertListener)
+        listener.listening = 0
+
+        async def notify(*a, **k):
+            return "live"
+
+        async def run():
+            proc = await asyncio.create_subprocess_exec("sleep", "60")
+            with mock.patch.object(asyncio, "create_subprocess_exec", mock.AsyncMock(return_value=proc)):
+                await listener.send_notification({}, {"name": "Cam", "consoleName": "C", "uid": "c1_x"},
+                                                 {"kind": "person", "start": time.time()})
+            return proc.returncode
+        with mock.patch.object(h, "send_desktop_notification", notify), \
+             mock.patch.object(h, "alert_image_path", return_value=None), \
+             mock.patch.object(h.shutil, "which", return_value="/usr/bin/omarchy-shell"), \
+             mock.patch.object(h, "SHELL_CALL_SECONDS", 0.5):
+            started = time.monotonic()
+            code = asyncio.run(run())
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIsNotNone(code)      # killed and reaped

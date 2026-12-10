@@ -46,8 +46,8 @@ ShellRoot {
   // return from enlarged/timeline) are asked about together, in one
   // `eld-unifi-protect streams` run per console and quality, so a console
   // slow to answer holds back only its own cameras. The helper prints one
-  // line per camera as it is found and ends itself within 25 s
-  // (STREAMS_SECONDS); a run not done in 30 s is killed here.
+  // line per camera as it is found and ends itself within 25 s (its key
+  // lookup, then STREAMS_SECONDS); a run not done in 30 s is killed here.
   property var streamBatchQueue: ({})     // "console|quality" -> {uid: [callbacks]}
   property var streamBatchRunning: ({})   // "console|quality" -> true
 
@@ -87,19 +87,21 @@ ShellRoot {
   // Every camera still waiting gets "" (a failure: its tile retries).
   function answerStreams(quality, pending) {
     var uids = Object.keys(pending)
-    for (var i = 0; i < uids.length; i++) answerStream(quality, pending[uids[i]], uids[i], "", false)
+    for (var i = 0; i < uids.length; i++) answerStream(quality, pending[uids[i]], uids[i], "", false, 0)
   }
 
   // One camera's answer, to every tile that asked for it.
-  function answerStream(quality, callbacks, uid, raw, vouched) {
+  function answerStream(quality, callbacks, uid, raw, vouched, checkedAt) {
     var fresh = typeof raw === "string" ? raw.trim() : ""
     var validRtsp = /^rtsp:\/\/127\.0\.0\.1:\d{1,5}\/[^\s?#@]{1,300}$/.test(fresh)
     var validFile = fresh.indexOf("file:///") === 0
     var key = uid + "|" + quality
-    // Only the helper's own word that the relay is running vouches; an
+    // Only the helper's own word that the relay is running vouches, from
+    // when it looked (its time, never later than now; none is never): an
     // address it did not vouch for is asked about again (a failure).
-    if (validRtsp && vouched !== true) { fresh = ""; validRtsp = false }
-    if (validRtsp) shell.vouchedAt[key] = Date.now()
+    var checked = typeof checkedAt === "number" && checkedAt > 0 ? Math.min(Date.now(), checkedAt * 1000) : 0
+    if (validRtsp && (vouched !== true || checked === 0)) { fresh = ""; validRtsp = false }
+    if (validRtsp) shell.vouchedAt[key] = checked
     // The tiles first: one already on this address starts now. Then a new
     // address, which starts the others by way of their playUrl.
     for (var j = 0; j < (callbacks || []).length; j++) {
@@ -135,7 +137,7 @@ ShellRoot {
         if (!Object.prototype.hasOwnProperty.call(run.pending, answer.uid)) return
         var callbacks = run.pending[answer.uid]
         delete run.pending[answer.uid]
-        shell.answerStream(run.quality, callbacks, answer.uid, answer.url, answer.vouched)
+        shell.answerStream(run.quality, callbacks, answer.uid, answer.url, answer.vouched, answer.checkedAt)
       }
 
       // Exactly once: whatever was not answered fails, and the next run
@@ -162,7 +164,7 @@ ShellRoot {
         onRunningChanged: if (!running && !run.done) notStarted.restart()
       }
 
-      // Killed after 30 s; the helper ends itself after 25 (STREAMS_SECONDS).
+      // Killed after 30 s; the helper ends itself within 25 (STREAMS_SECONDS).
       Timer {
         id: wait
         interval: 30000
@@ -1000,9 +1002,14 @@ ShellRoot {
     // Its address may change in the same flip, before or after the key: an
     // answer still on the way is for the camera before, and is dropped (the
     // serial), so the new one is connected once both have settled.
-    onKeyChanged: { failures = 0; retry.stop(); refreshSerial++; refreshing = false; Qt.callLater(stream.connect) }
+    // (Not as it is made: Component.onCompleted connects it then.)
+    property bool made: false
+    onKeyChanged: {
+      failures = 0; retry.stop(); refreshSerial++; refreshing = false
+      if (made) Qt.callLater(stream.connect)
+    }
     onPlayUrlChanged: connect()
-    Component.onCompleted: connect()
+    Component.onCompleted: { made = true; connect() }
 
     // Nothing streams behind a locked screen or while hidden behind an
     // enlarged camera; it starts again when visible and unlocked.
